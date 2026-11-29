@@ -1,5 +1,5 @@
 script_name("fixes")
-script_version("0.27.9")
+script_version("0.27.10")
 
 -- /perf (akacross.perf): first, so it sees this script's waits and handlers. Inert until /perf.
 do local ok, perf = pcall(require, 'akacross.perf'); if ok then perf.setup{env = getfenv(1)} end end
@@ -635,25 +635,12 @@ local gamePatches = {
     {   -- AddHospitalRestartPoint has no bounds check and MAX_RESTART_POINTS is
         -- 10, so call 11 walks past HospitalRestartPoints (0xA43318, 120 bytes)
         -- into PoliceRestartPoints (0xA43390); SA-MP drives this through
-        -- SetSpawnInfo. NOPing the `mov [0xA4326C],cx` write-back pins
-        -- NumberOfHospitalRestarts so every call rewrites slot 0. Side effect:
-        -- hospital restart points stop registering. The wasted respawn below
-        -- reads that list: with the count at 0 its point is never written,
-        -- so the patch after this one keeps that respawn from running
+        -- SetSpawnInfo. Its `mov cx,[0xA4326C]` becomes `xor ecx,ecx`: every
+        -- call writes slot 0 and leaves the count at 1, so the wasted respawn
+        -- goes to SA-MP's latest spawn point. That respawn has to run: SA-MP
+        -- respawns the player only once the ped is alive again
         name = "CRestart::AddHospitalRestartPoint overflow",
-        va = 0x460773, from = hexBytes("66 89 0D 6C 32 A4 00"), to = nops(7)
-    },
-    {   -- CGameLogic::Update, three seconds after the ped dies: a dead ped
-        -- (state 0x37) and a dying ped that is stuck (state 0x36, flag 0x20)
-        -- call KillPlayer and set GameState to WASTED, and the wasted case
-        -- then teleports to the closest hospital. Both branches jump to the
-        -- arrest test instead. SA-MP respawns the player itself
-        name = "CGameLogic::Update dead ped does not start a wasted respawn",
-        va = 0x442CEF, from = hexBytes("74 0E"), to = hexBytes("EB 2D")
-    },
-    {
-        name = "CGameLogic::Update dying ped does not start a wasted respawn",
-        va = 0x442CFD, from = hexBytes("74 1F"), to = hexBytes("EB 1F")
+        va = 0x460730, from = hexBytes("66 8B 0D 6C 32 A4 00"), to = hexBytes("31 C9 90 90 90 90 90")
     },
     {   -- CRenderer::AddEntityToRenderList stores into ms_aVisibleEntityPtrs
         -- (1000 slots) unchecked; past 1000 it overwrites the counts after it,
@@ -5443,6 +5430,38 @@ end
     end
 end)()
 
+--------------------------------------------------------------------------------
+-- The wasted respawn yields to the server's revive
+--------------------------------------------------------------------------------
+-- A dead player ped makes CGameLogic::Update call KillPlayer and set GameState
+-- to WASTED; 3 s later the game resets the player at the hospital point, and
+-- SA-MP spawns it only after that. A server that revives the player itself
+-- (health over 0 while still WASTED, as an injured system does) would be
+-- reset on top of its revive: the wasted state is ended instead, and the
+-- player state stays HAS_DIED, so the dead ped is not killed again, until
+-- the ped is out of the dead states.
+;(function()   -- its own function: the chunk is at Lua's 200 locals
+local WR = {GAME_STATE = 0x96A8B0, PLAYER = 0xB7CD98, PLAYER_STATE = 0xB7CE74}   -- CGameLogic::GameState, CWorld::Players[0] and its m_nPlayerState
+
+-- From the main loop, every frame
+function wastedFrame()
+    local ped = readU32(WR.PLAYER)
+    if ped == 0 then WR.ped = nil; return end
+    if WR.ped ~= ped then
+        if not readable(ped, 0x544) then return end
+        WR.ped, WR.hp, WR.state = ped, ffi.cast("float*", ped + 0x540), ffi.cast("uint32_t*", ped + 0x530)
+    end
+    if readU8(WR.GAME_STATE) == 1 and WR.hp[0] > 0 then
+        ffi.cast("uint8_t*", WR.GAME_STATE)[0] = 0
+        WR.yielded = true
+        log(("[fixes] wasted respawn: the server revived the player (health %.0f); the game's respawn stands down"):format(WR.hp[0]), "info")
+    elseif WR.yielded and WR.state[0] ~= 54 and WR.state[0] ~= 55 then
+        ffi.cast("uint8_t*", WR.PLAYER_STATE)[0] = 0
+        WR.yielded = false
+    end
+end
+end)()
+
 function onReceivePacket(id, bs)
     deathPacketIn(id, bs)
 end
@@ -5572,6 +5591,7 @@ function main()
         driftFrame()
         chuteTick()
         deathFrame()
+        wastedFrame()
         timed('thread:fixes/references', refPoolTick)
         local now = os.clock()
         if now >= nextFilterCheck then nextFilterCheck = now + 1; exceptionFilterTick(); PG.tick(); FPS.cleoTick(); crashFixTick(now); streamTimerFlush(); drawCounterTick() end

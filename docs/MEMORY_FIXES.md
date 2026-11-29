@@ -626,11 +626,11 @@ this entry declares `75` as a `conflicts` state and stands down.
 ## 16. Hospital restart point buffer overflow
 
 ```
-0x460773   66 89 0D 6C 32 A4 00 -> 90 90 90 90 90 90 90
+0x460730   66 8B 0D 6C 32 A4 00 -> 31 C9 90 90 90 90 90
 ```
 
-**`CRestart::AddHospitalRestartPoint` (0x460730)**, seven NOPs over the final
-store:
+**`CRestart::AddHospitalRestartPoint` (0x460730)**: the load of the count
+becomes `xor ecx, ecx`:
 
 ```
 460730:  66 8b 0d 6c 32 a4 00  mov cx,[0xA4326C]      ; NumberOfHospitalRestarts
@@ -653,28 +653,41 @@ past `HospitalRestartPoints` into `PoliceRestartPoints`. SA-MP reaches this
 through `SetSpawnInfo`, so a server that resets spawn info repeatedly walks the
 counter up without limit.
 
-Killing the write-back pins the index at whatever it currently is (0 in
-practice), so every call rewrites slot 0 and nothing overflows. The count
-staying 0 means `FindClosestHospitalRestartPoint` (0x460850) leaves its
-output unwritten: the loop is skipped (`jbe` at 0x460959) and a closest
-index of -1 returns without a store (0x460A0E).
+With the index always 0, every call rewrites slot 0 and the write-back leaves
+the count at 1. Slot 0 is SA-MP's latest spawn point, and nothing overflows.
 
-That output is the wasted respawn. `CGameLogic::Update` (0x442AD0), three
-seconds after the ped is dead, calls it and teleports the player there
-(`RestorePlayerStuffDuringResurrection`, health back to the maximum, then
-`Teleport` of that point plus 1 on z). With the list empty the point is
-whatever was on the stack. On 2026-11-24 16:38 the ped was at 1288.6,
--1399.5 when it died, and the next life started at exactly 0, 0, falling
-from 180 with health 100: Blueberry, not the server's teleport.
+That list feeds the wasted respawn. `CGameLogic::Update` (0x442AD0), three
+seconds after the ped is dead (`m_nPedState == 0x37`, or 0x36 with flag 0x20),
+calls `KillPlayer`, sets `GameState = WASTED`, and then teleports the player
+to `FindClosestHospitalRestartPoint` (0x460850) with health back to the
+maximum. SA-MP respawns the player only after that: its local player waits
+for the ped to leave the dead and dying states, then spawns it from the spawn
+info.
 
-Two branches enter that flow. A dead ped (`m_nPedState == 0x37`, `je` at
-0x442CEF) and a dying ped that is stuck (`0x36` and flag 0x20, `je` at
-0x442CFD) both become unconditional jumps to the arrest test at 0x442D1E.
-`KillPlayer` and the `GameState = WASTED` store (0x442D11) are not reached.
-The server's respawn is the one that stands.
+**A server's revive comes first.** Some servers revive the player
+themselves: Unity RP's injured system sets health within 0.2 s of a death,
+plays its animation and attaches an object. The wasted reset 3 s later then
+teleports and resets the player on top of that, leaving them frozen with the
+server's object in hand (2026-11-26, a death right after logging in
+mid-air). So fixes checks every frame (`wastedFrame`): while `GameState` is
+WASTED (0x96A8B0 = 1) and the player ped's health is over 0, it sets
+`GameState` back to 0 and the game's reset never runs. `m_nPlayerState`
+(0xB7CE74) stays HAS_DIED while the ped is in a dead state (54 or 55), so
+the dead check does not kill it again. It goes back to PLAYING once the
+server spawns the ped. A server that leaves the player dead (a minigame)
+still gets the game's respawn.
 
-MiTurboFix makes the same patch once SA-MP is up, so with both installed this
-lands as `already`.
+**History.** Until 0.27.9 the write-back was NOPed, which pinned the count at
+0. `FindClosestHospitalRestartPoint` then skipped its loop (`jbe` at 0x460959)
+and left its output unwritten, so the respawn went to whatever was on the
+stack. On 2026-11-24 the next life started at 0, 0, falling from 180.
+0.27.7 and 0.27.8 answered that by jumping over the wasted flow (0x442CEF,
+0x442CFD). On a server that never calls `SpawnPlayer` after a death (a
+minigame on 2026-11-26), the ped then stayed dead with the death camera
+swaying above it until a reconnect.
+
+MiTurboFix NOPs the write-back once SA-MP is up. With both installed the count
+stays 0 and the respawn goes back to the unwritten point.
 
 ---
 

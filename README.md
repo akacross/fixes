@@ -38,7 +38,12 @@ Crashes:
 - Respawning at Blueberry (0, 0), falling from the sky, after a fall death.
   Three seconds after a death the game ran its single-player "wasted"
   respawn to the closest hospital, but SA-MP keeps that list empty, so the
-  point was unset. That respawn no longer runs; the server's spawn stands.
+  point was unset. That respawn now goes to SA-MP's latest spawn point. It
+  still has to run, since SA-MP spawns a dead player only once the game has
+  revived the ped (skipping it left a minigame death stuck under the death
+  camera). When the server revives the player first (an injured system
+  setting health), the game's respawn stands down, so the player is not
+  reset 3 seconds later.
 - Spectating a ped that has no task: the camera crashed every frame (SA-MP
   swallowed it as "Warning(s007) ... at 0x523E6B") and was left half
   updated.

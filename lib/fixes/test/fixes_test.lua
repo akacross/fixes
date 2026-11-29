@@ -456,6 +456,25 @@ do
     ok(env.fixMarkerModels(true) == false, 'no model info array: refused')
 end
 
+print('\n== the wasted respawn yields to a server revive')
+do
+    local GAME_STATE, PLAYER, PLAYER_STATE, ped = 0x96A8B0, 0xB7CD98, 0xB7CE74, 0x07000000
+    local function hp(v) mem[ped + 0x540] = v end   -- the fake ffi reads a float* as one slot
+    putU32(PLAYER, ped); putU32(ped + 0x530, 55); hp(0)
+    mem[GAME_STATE], mem[PLAYER_STATE] = 1, 1                        -- KillPlayer ran: WASTED, HAS_DIED
+    env.wastedFrame()
+    ok(mem[GAME_STATE] == 1 and mem[PLAYER_STATE] == 1, 'dead at health 0: the game respawns as usual')
+    hp(25)
+    env.wastedFrame()
+    ok(mem[GAME_STATE] == 0 and mem[PLAYER_STATE] == 1, 'revived by the server: WASTED ends, HAS_DIED kept while the ped lies dead')
+    env.wastedFrame()
+    ok(mem[PLAYER_STATE] == 1, 'still in the dead state: not killed again')
+    putU32(ped + 0x530, 1)
+    env.wastedFrame()
+    ok(mem[PLAYER_STATE] == 0, 'spawned (state 1): playing again')
+    putU32(PLAYER, 0)
+end
+
 print('\n== /fixes shows how many are stored')
 putU32(0x02B20000 + COUNT_RVA, 1242)
 env.fixesCommand('')
