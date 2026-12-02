@@ -1,5 +1,5 @@
 script_name("fixes")
-script_version("0.27.10")
+script_version("0.27.11")
 
 -- /perf (akacross.perf): first, so it sees this script's waits and handlers. Inert until /perf.
 do local ok, perf = pcall(require, 'akacross.perf'); if ok then perf.setup{env = getfenv(1)} end end
@@ -92,12 +92,45 @@ local sampFallback = {
 local F1_BLOCK_SIZE = 28    -- the VK_F1 polling block
 local F1_CALL_SIZE  = 5     -- the E8 call to the help dialog that follows it
 
-local function readU8(va)
-    return ffi.cast("uint8_t*", va)[0]
-end
-
-local function readU32(va)
-    return ffi.cast("uint32_t*", va)[0]
+-- The pointer ctypes are parsed once (a string ctype was parsed on every
+-- read; these run every frame from refPoolTick). A block, not new locals: this
+-- chunk is at Lua's 200-local limit.
+-- An address given as a number is copied into a buffer kept for the session
+-- (RtlMoveMemory, or memmove where there is no kernel32), taking the address
+-- as an integer: a cast boxed a new pointer cdata on every read, and these
+-- run every frame and for every script in the game's script list (the chute
+-- look, 10 times a second) - most of fixes' 40 KB/s. The same bytes are
+-- read; anything that is not a plain number takes the cast as before.
+local readU8, readU32
+do
+    local U8P, U32P = ffi.typeof("uint8_t*"), ffi.typeof("uint32_t*")
+    local move
+    for _, sym in ipairs({"RtlMoveMemory", "memmove"}) do
+        local alias = "fx_move_" .. sym
+        pcall(ffi.cdef, ("void %s(void* dst, uintptr_t src, size_t n) __asm__(\"%s\");"):format(alias, sym))
+        local ok, fn = pcall(function() return ffi.C[alias] end)
+        if ok and fn then move = fn break end
+    end
+    if move then
+        local b8, b32 = ffi.new("uint8_t[1]"), ffi.new("uint32_t[1]")
+        function readU8(va)
+            if type(va) ~= "number" then return ffi.cast(U8P, va)[0] end
+            move(b8, va, 1)
+            return b8[0]
+        end
+        function readU32(va)
+            if type(va) ~= "number" then return ffi.cast(U32P, va)[0] end
+            move(b32, va, 4)
+            return b32[0]
+        end
+    else
+        function readU8(va)
+            return ffi.cast(U8P, va)[0]
+        end
+        function readU32(va)
+            return ffi.cast(U32P, va)[0]
+        end
+    end
 end
 
 -- Resolve one samp.dll symbol: signature first, table second.
@@ -913,6 +946,15 @@ for _, v in ipairs({
     -- SA-MixSets (Junior_Djjr, MIT): the shadows' and headlight glows' 0.4 / 0.1 snap
     {0x70C6A9, "a car's headlight glow on the ground moves smoothly", "CD CC CC 3E", "00 00 00 00", "smoothshadows"},
     {0x70C2D6, "a car's shadow moves smoothly", "CD CC CC 3D", "00 00 00 00", "smoothshadows"},
+    -- the soft shadows volshadows leaves; vehicles at their calls, as crashfix holds StoreShadowForVehicle's entry
+    {0x707B40, "no ped shadows (CShadows::StoreShadowForPedObject)", "83", "C3", "nosoftshadows"},
+    {0x707CA0, "no real-time shadows (CShadows::StoreRealTimeShadow)", "83", "C3", "nosoftshadows"},
+    {0x70C750, "no pole shadows (CShadows::StoreShadowForPole)", "83", "C3", "nosoftshadows"},
+    {0x6ABCF5, "no car shadows", "E8 A6 00 06 00", "90 90 90 90 90", "nosoftshadows"},
+    {0x6BD667, "no bike shadows", "E8 34 E7 04 00", "90 90 90 90 90", "nosoftshadows"},
+    {0x6C0B21, "no BMX shadows", "E8 7A B2 04 00", "90 90 90 90 90", "nosoftshadows"},
+    {0x6C58A0, "no helicopter shadows", "E8 FB 64 04 00", "90 90 90 90 90", "nosoftshadows"},
+    {0x6CA73A, "no plane shadows", "E8 61 16 04 00", "90 90 90 90 90", "nosoftshadows"},
     -- the weapon icon's 58 wide against 47 high: 47 (the float beside it) both ways
     {0x58D94D, "the HUD fist icon square", "50 6C 86 00", "4C 6C 86 00", "weaponicon"},
     {0x58D896, "the HUD weapon icon square", "50 6C 86 00", "4C 6C 86 00", "weaponicon"},
@@ -1119,6 +1161,7 @@ local OPTIONS = {
         label = "16:9 and the other resolutions the game hides are listed (a saved resolution may move to another mode; SA-MP draws a bigger radar at 16:10 and wider)"},
     background = {default = true, label = "the game keeps running in the background and the pause menu"},
     smoothshadows = {default = true, label = "car shadows and headlight glows move smoothly on the ground (MixSets)"},
+    nosoftshadows = {default = false, label = "no soft shadows under peds, vehicles and poles (with volshadows on, vehicles lose theirs too)"},
     weaponicon = {default = false, label = "the HUD weapon icon square, not stretched (MixSets)"},
     scrollreload = {default = false, label = "the mouse wheel does not cancel a reload (MixSets; changes weapon switching)"},
     doubleskid = {default = true, label = "trucks with double rear wheels leave both skidmarks (MixSets)"},
@@ -1636,10 +1679,18 @@ pcall(ffi.cdef, [[ size_t VirtualQuery(const void*, void*, size_t); ]])
 local readable
 do
     local mbi = ffi.new("uint32_t[7]")          -- MEMORY_BASIC_INFORMATION, reused
+    -- VirtualQuery taking the address as an integer: the const void* cast
+    -- was a new cdata per call (the chute look asks for every script).
+    pcall(ffi.cdef, [[ size_t fx_vq(uintptr_t address, void* info, size_t size) __asm__("VirtualQuery"); ]])
+    local okVq, vq = pcall(function() return ffi.C.fx_vq end)
+    if not okVq then vq = nil end
     function readable(va, size)
         local at, stop = va, va + size
         while at < stop do
-            if ffi.C.VirtualQuery(ffi.cast("const void*", at), mbi, 28) == 0 then return false end
+            local got
+            if vq and type(at) == "number" then got = vq(at, mbi, 28)
+            else got = ffi.C.VirtualQuery(ffi.cast("const void*", at), mbi, 28) end
+            if got == 0 then return false end
             local protect = tonumber(mbi[5])
             if tonumber(mbi[4]) ~= 0x1000 or protect % 0x200 >= 0x100 or protect == 0x01 or protect == 0 then
                 return false                        -- not MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS
@@ -3374,37 +3425,64 @@ local pruneReferences
 
 -- Each frame: a reserve ready if the last one went, and one slice of the pools
 -- pruned so stale references go back to the free list before it runs dry.
+-- Every pointer it reads through is cast once and kept, and cast again only
+-- when the address it holds changes (a pool made anew): a cast boxes a new
+-- cdata, about 20 of them a frame before. The values are still read each
+-- frame through the kept pointers, so nothing read is stale.
+do   -- a block: the chunk is at Lua's 200 locals
+-- pool.slot  -> the CPool* global; pool.cp, pool.head -> that CPool's
+-- {objects, flags, size}; pool.flags, pool.flagAt -> its flag bytes.
+local function refPoolHead(pool)
+    local slot = pool.slot
+    if not slot then slot = ffi.cast("uint32_t*", pool[1]); pool.slot = slot end
+    local cp = slot[0]
+    if cp == 0 then return nil end
+    if pool.cp ~= cp then pool.cp, pool.head = cp, ffi.cast("uint32_t*", cp) end
+    return pool.head
+end
+
 function refPoolTick()
     if not refPool or refPool.owner then return end
-    if readU32(refPool.ready) == 0 and readU32(refPool.made) < REF_MAX then
+    local readyP, madeP = refPool.readyP, refPool.madeP
+    if not readyP then
+        readyP, madeP = ffi.cast("uint32_t*", refPool.ready), ffi.cast("uint32_t*", refPool.made)
+        refPool.readyP, refPool.madeP = readyP, madeP
+    end
+    if readyP[0] == 0 and madeP[0] < REF_MAX then
         local reserve = refPoolReserve()
         if reserve then
-            ffi.cast("uint32_t*", refPool.made)[0] = readU32(refPool.made) + 1
-            ffi.cast("uint32_t*", refPool.ready)[0] = reserve
+            madeP[0] = madeP[0] + 1
+            readyP[0] = reserve
         end
     end
 
     pruneReferences = pruneReferences or ffi.cast("void(__thiscall*)(uintptr_t)", REF_PRUNE)
     local total = 0
     for _, pool in ipairs(REF_POOLS) do
-        local cp = readU32(pool[1])
-        if cp ~= 0 then total = total + readU32(cp + 8) end
+        local head = refPoolHead(pool)
+        if head then total = total + head[2] end
     end
     if total == 0 then return end
     local count = math.ceil(total / REF_SLICES)
     if refCursor >= total then refCursor = 0 end
     local base = 0
     for _, pool in ipairs(REF_POOLS) do
-        local cp = readU32(pool[1])
-        if cp ~= 0 then
-            local objects, flags, size = readU32(cp), readU32(cp + 4), readU32(cp + 8)
-            for i = math.max(refCursor - base, 0), math.min(refCursor + count - base, size) - 1 do
-                if readU8(flags + i) < 0x80 then pruneReferences(objects + i * pool[2]) end
+        local head = refPoolHead(pool)
+        if head then
+            local objects, flags, size = head[0], head[1], head[2]
+            local first, last = math.max(refCursor - base, 0), math.min(refCursor + count - base, size) - 1
+            if first <= last then
+                if pool.flags ~= flags then pool.flags, pool.flagAt = flags, ffi.cast("uint8_t*", flags) end
+                local flagAt = pool.flagAt
+                for i = first, last do
+                    if flagAt[i] < 0x80 then pruneReferences(objects + i * pool[2]) end
+                end
             end
             base = base + size
         end
     end
     refCursor = refCursor + count
+end
 end
 
 --------------------------------------------------------------------------------
@@ -4494,6 +4572,18 @@ function FPS.cleoFile()
     return found
 end
 
+-- Does the script code at va start with CLEO_HEAD? Read in place, under
+-- pcall as readBytes reads (a bad address answers false). Asked once a
+-- second for every running script: readBytes made a closure, a pointer and a
+-- 7-entry table for each.
+function FPS.headAt(va)
+    local p, head = ffi.cast("uint8_t*", va), FPS.CLEO_HEAD
+    for i = 1, #head do
+        if p[i - 1] ~= head[i] then return false end
+    end
+    return true
+end
+
 -- The running Car Speed FPS Fix scripts (not those already pointed at an 0A93).
 function FPS.cleoScripts()
     local found, script, guard = {}, readU32(0xA8B42C), 0
@@ -4501,7 +4591,9 @@ function FPS.cleoScripts()
     while script ~= 0 and guard < 1000 do
         guard = guard + 1
         local base = readU32(script + 0x10)
-        if base ~= 0 and bytesEqual(readBytes(base, 7), FPS.CLEO_HEAD) and readU32(script + 0x14) ~= ending then
+        local okHead, isHead = false, false
+        if base ~= 0 then okHead, isHead = pcall(FPS.headAt, base) end
+        if okHead and isHead and readU32(script + 0x14) ~= ending then
             local body = readBytes(base, 96)
             for i = 8, 95 do
                 if body[i] == 0x8C and body[i + 1] == 0x0A then found[#found + 1] = script; break end
@@ -4697,15 +4789,21 @@ local DRIFT = {
     swept = {}, sweep = {i = 1, id = 0, count = 0, running = false, done = false},
 }
 
--- -> milliseconds, from QueryPerformanceCounter
+-- -> milliseconds, from QueryPerformanceCounter.
+-- tick[0] is an int64 cdata (it does not fit in a Lua number), and a new one
+-- was boxed on every call. The two uint32 halves are ordinary numbers.
 function DRIFT.clock()
     if not DRIFT.perTick then
         local f = ffi.new("int64_t[1]")
         ffi.C.fx_qpf(f)
-        DRIFT.perTick, DRIFT.tick = 1000 / tonumber(f[0]), ffi.new("int64_t[1]")
+        local u = ffi.cast("uint32_t*", f)
+        DRIFT.perTick = 1000 / (u[0] + u[1] * 4294967296)
+        DRIFT.tick = ffi.new("int64_t[1]")
+        DRIFT.tickU32 = ffi.cast("uint32_t*", DRIFT.tick)
     end
     ffi.C.fx_qpc(DRIFT.tick)
-    return tonumber(DRIFT.tick[0]) * DRIFT.perTick
+    local lo, hi = DRIFT.tickU32[0], DRIFT.tickU32[1]
+    return (lo + hi * 4294967296) * DRIFT.perTick
 end
 
 -- The draw counter's world detail: a header, then its lines indented
@@ -5229,21 +5327,66 @@ end
     local TASK_TYPE = ffi.typeof("int(__thiscall*)(uintptr_t)")
     local TASK_SUB = ffi.typeof("uintptr_t(__thiscall*)(uintptr_t)")
 
-    -- The ped's primary tasks, each slot's tree: "0:701>808 3:208>207"
+    -- The ped's primary tasks, each slot's tree: "0:701>808 3:208>207".
+    -- Function pointers are cached by vtable address: a new ffi.cast per node
+    -- was most of deathtrace's 36 KB/s at 60 Hz. The formatted string is
+    -- reused while the id chain stays the same.
+    local typeFn, subFn = {}, {}
+    local TASK_SUB32 = ffi.typeof("uint32_t(__thiscall*)(uintptr_t)")
+    local lastIds, lastIdN, lastTasks = {}, 0, ""
+    local parts, bitIds = {}, {}
+    local function asType(addr)
+        local f = typeFn[addr]
+        if not f then f = ffi.cast(TASK_TYPE, addr); typeFn[addr] = f end
+        return f
+    end
+    local function asSub(addr)
+        local f = subFn[addr]
+        if not f then f = ffi.cast(TASK_SUB32, addr); subFn[addr] = f end
+        return f
+    end
     local function tasks(ped)
         local intel = readU32(ped + 0x47C)
-        if intel == 0 or not readable(intel, 0x18) then return "" end
-        local slots = {}
-        for slot = 0, 4 do
-            local task, chain = readU32(intel + 4 + slot * 4), {}
-            while task ~= 0 and #chain < 8 and readable(task, 12) and readable(readU32(task), 20) do
-                local vt = readU32(task)
-                chain[#chain + 1] = tostring(ffi.cast(TASK_TYPE, readU32(vt + 16))(task))
-                task = tonumber(ffi.cast("uintptr_t", ffi.cast(TASK_SUB, readU32(vt + 8))(task)))
+        local n, same = 0, true
+        if intel ~= 0 and readable(intel, 0x18) then
+            for slot = 0, 4 do
+                local task, got = readU32(intel + 4 + slot * 4), 0
+                while task ~= 0 and got < 8 and readable(task, 12) and readable(readU32(task), 20) do
+                    if got == 0 then
+                        n = n + 1
+                        local mark = -(slot + 1)
+                        if lastIds[n] ~= mark then same = false end
+                        lastIds[n] = mark
+                    end
+                    local vt = readU32(task)
+                    local typ = asType(readU32(vt + 16))(task)
+                    n = n + 1
+                    if lastIds[n] ~= typ then same = false end
+                    lastIds[n] = typ
+                    got = got + 1
+                    task = asSub(readU32(vt + 8))(task)
+                end
             end
-            if #chain > 0 then slots[#slots + 1] = slot .. ":" .. table.concat(chain, ">") end
         end
-        return table.concat(slots, " ")
+        if same and n == lastIdN then return lastTasks end
+        lastIdN = n
+        local pn, i = 0, 1
+        while i <= n do
+            local slot = -lastIds[i] - 1
+            i = i + 1
+            local bn = 0
+            while i <= n and lastIds[i] >= 0 do
+                bn = bn + 1
+                bitIds[bn] = lastIds[i]
+                i = i + 1
+            end
+            for k = bn + 1, #bitIds do bitIds[k] = nil end
+            pn = pn + 1
+            parts[pn] = slot .. ":" .. table.concat(bitIds, ">")
+        end
+        for k = pn + 1, #parts do parts[k] = nil end
+        lastTasks = pn == 0 and "" or table.concat(parts, " ")
+        return lastTasks
     end
 
     local function named(chain)
@@ -5253,13 +5396,30 @@ end
         end))
     end
 
-    local function prune(list, now)
+    -- Dropped snapshot tables are kept and refilled, so a 60 Hz sample does
+    -- not allocate a new one after the first 3 s.
+    local spare = {}
+    local function prune(list, now, pool)
         local keep = 1
         while keep <= #list and now - list[keep].t > DEATH.KEEP do keep = keep + 1 end
         if keep > 1 then
+            if pool then for i = 1, keep - 1 do pool[#pool + 1] = list[i] end end
             for i = keep, #list do list[i - keep + 1] = list[i] end
             for i = #list - keep + 2, #list do list[i] = nil end
         end
+    end
+    local function takeFrame()
+        local n = #spare
+        if n > 0 then
+            local s = spare[n]
+            spare[n] = nil
+            return s
+        end
+        return {t = 0, hp = 0, ar = 0, state = 0, car = "", tasks = "", speed = 0, x = 0, y = 0, z = 0}
+    end
+    local function copyFrame(f)
+        return {t = f.t, hp = f.hp, ar = f.ar, state = f.state, car = f.car, tasks = f.tasks,
+            speed = f.speed, x = f.x, y = f.y, z = f.z}
     end
 
     function DEATH.write(lines)
@@ -5325,6 +5485,8 @@ end
     -- again only when the ped pointer changes (a respawn); readable() is
     -- asked then, not every frame.
     local watched, hpPtr, arPtr, statePtr
+    -- the vehicle description, again when the car or its driver changes, or each second
+    local lastCar = {ptr = 0, driver = 0, at = -math.huge, str = ""}
 
     -- From the main loop, every frame
     function deathFrame()
@@ -5347,19 +5509,32 @@ end
         if now - DEATH.lastAt >= DEATH.EVERY or (dead and not DEATH.dead) then
             DEATH.lastAt = now
             local car = ""
-            if readU8(ped + 0x46D) % 2 == 1 and readU32(ped + 0x58C) ~= 0 then car = entity(readU32(ped + 0x58C)) end
+            if readU8(ped + 0x46D) % 2 == 1 then
+                local cp = readU32(ped + 0x58C)
+                if cp ~= 0 then
+                    local lc, driver = lastCar, readU32(cp + 0x460)
+                    if cp ~= lc.ptr or driver ~= lc.driver or now - lc.at >= 1000 then
+                        lc.ptr, lc.driver, lc.at, lc.str = cp, driver, now, entity(cp)
+                    end
+                    car = lc.str
+                end
+            end
             local okT, tree = pcall(tasks, ped)
             local okS, speed = pcall(getCharSpeed, PLAYER_PED)
             local okC, x, y, z = pcall(getCharCoordinates, PLAYER_PED)
-            frames[#frames + 1] = {t = now, hp = hp, ar = ar, state = state, car = car, tasks = okT and tree or "?",
-                speed = okS and speed or 0, x = okC and x or 0, y = okC and y or 0, z = okC and z or 0}
+            local f = takeFrame()
+            f.t, f.hp, f.ar, f.state, f.car = now, hp, ar, state, car
+            f.tasks, f.speed = okT and tree or "?", okS and speed or 0
+            f.x, f.y, f.z = okC and x or 0, okC and y or 0, okC and z or 0
+            frames[#frames + 1] = f
         end
-        prune(frames, now)
+        prune(frames, now, spare)
         prune(DEATH.net, now)
         prune(DEATH.sent, now)
         if dead and not DEATH.dead and not DEATH.dying then
+            -- copy by value: the live snapshots reuse their tables
             local frozen = {}
-            for i, f in ipairs(frames) do frozen[i] = f end
+            for i, f in ipairs(frames) do frozen[i] = copyFrame(f) end
             local net, sent = {}, {}
             for i, n in ipairs(DEATH.net) do net[i] = n end
             for i, s in ipairs(DEATH.sent) do sent[i] = s end
@@ -5443,16 +5618,19 @@ end)()
 ;(function()   -- its own function: the chunk is at Lua's 200 locals
 local WR = {GAME_STATE = 0x96A8B0, PLAYER = 0xB7CD98, PLAYER_STATE = 0xB7CE74}   -- CGameLogic::GameState, CWorld::Players[0] and its m_nPlayerState
 
--- From the main loop, every frame
+-- From the main loop, every frame. The two addresses it reads every frame
+-- are cast once (two new cdata a frame before).
+WR.playerP = ffi.cast("uint32_t*", WR.PLAYER)
+WR.gameStateP = ffi.cast("uint8_t*", WR.GAME_STATE)
 function wastedFrame()
-    local ped = readU32(WR.PLAYER)
+    local ped = WR.playerP[0]
     if ped == 0 then WR.ped = nil; return end
     if WR.ped ~= ped then
         if not readable(ped, 0x544) then return end
         WR.ped, WR.hp, WR.state = ped, ffi.cast("float*", ped + 0x540), ffi.cast("uint32_t*", ped + 0x530)
     end
-    if readU8(WR.GAME_STATE) == 1 and WR.hp[0] > 0 then
-        ffi.cast("uint8_t*", WR.GAME_STATE)[0] = 0
+    if WR.gameStateP[0] == 1 and WR.hp[0] > 0 then
+        WR.gameStateP[0] = 0
         WR.yielded = true
         log(("[fixes] wasted respawn: the server revived the player (health %.0f); the game's respawn stands down"):format(WR.hp[0]), "info")
     elseif WR.yielded and WR.state[0] ~= 54 and WR.state[0] ~= 55 then
@@ -5469,6 +5647,7 @@ end
 function onSendRpc(id, bs)
     deathRpcOut(id, bs)
 end
+
 
 function main()
     -- gta_sa.exe is mapped before any script runs: the code patches go in now
@@ -5585,13 +5764,14 @@ function main()
     if options.drift then startDrift() end
     if options.deathtrace then startDeathTrace() end
 
+    -- Each step has its own /perf row (a plain call while /perf is off).
     local nextFilterCheck = 0
     while true do
         wait(0)
-        driftFrame()
-        chuteTick()
-        deathFrame()
-        wastedFrame()
+        timed('thread:fixes/drift', driftFrame)
+        timed('thread:fixes/chute', chuteTick)
+        timed('thread:fixes/death', deathFrame)
+        timed('thread:fixes/wasted', wastedFrame)
         timed('thread:fixes/references', refPoolTick)
         local now = os.clock()
         if now >= nextFilterCheck then nextFilterCheck = now + 1; exceptionFilterTick(); PG.tick(); FPS.cleoTick(); crashFixTick(now); streamTimerFlush(); drawCounterTick() end

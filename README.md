@@ -294,6 +294,7 @@ that averted a crash says so.
 | `frameclone` | off | crash fix 19 (RwFrameCloneHierarchy); breaks SkyGFX |
 | `oldcrashfixes` | off | crash fixes 12 and 17, which MTA no longer installs |
 | `volshadows` | off | volumetric vehicle shadows (off: cheap blob shadows) |
+| `nosoftshadows` | off | no soft shadows under peds, vehicles and poles |
 | `textcache` | on | the text cache |
 | `framecaps` | on | the frame caps off while the Frame Limiter is off |
 | `floatclock` | on | the smooth clock for the camera and the weapon spread |

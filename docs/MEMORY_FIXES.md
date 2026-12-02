@@ -1739,6 +1739,7 @@ crashes.cfg except where noted):
 | nosound, novehiclelighting, nospecular, notargetblip, nointeriorreflections, nopostfx | off | 0x507750, 0x5D9A8F, 0x5D9ABE, 0x53E1EC, 0x555854, 0x53E227 |
 | windowed | on | 0x74872D, Alt+Enter windowed mode |
 | background | on | 0x53E9B3 and 0x561AF6: the game keeps running unfocused and in the pause menu |
+| nosoftshadows (ours) | off | ret at 0x707B40 (peds, cutscene objects), 0x707CA0 (real-time shadows), 0x70C750 (poles); vehicles at their `StoreShadowForVehicle` calls 0x6ABCF5, 0x6BD667, 0x6C0B21, 0x6C58A0, 0x6CA73A (car, bike, BMX, helicopter, plane), as crashfix's `shadow` row holds its entry. With `volshadows` on, vehicles lose those too |
 
 Its black-roads fix is entry 7 and its resolution unlock 11 and 12. A call
 another mod redirected at one of these sites is that mod's: SilentPatch
