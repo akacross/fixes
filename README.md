@@ -19,7 +19,8 @@ Crashes:
 - SA-MP's exception filter crashing on the eleventh exception: every one is
   swallowed, the first ten still printed.
 - Server RPCs whose sizes SA-MP trusts, a GameText style past 6 and a texture
-  dictionary's struct size (MiTurboFix's fixes).
+  dictionary's struct size (MiTurboFix's fixes). Menu and animation RPCs cut
+  off before a field they need are dropped.
 - Server teleports (player or vehicle) to a NaN position or far off the
   world: dropped before SA-MP moves anything.
 - A NaN, infinite or off-map position from anywhere (a server, another
@@ -67,6 +68,10 @@ Crashes:
   (MTA's `FixTearGasCrash`, missed in its 1.3 rewrite).
 - A looping sound of length 0 (a missing or empty sound) divided by zero:
   its play time stays at the loop's start (gta-reversed's fix).
+- SA-MP reading past the end of its chat memory each time a line is added,
+  which could crash on the first chat line (seen under Wine).
+- A remote player put into a car that has been deleted since: the enter-car
+  task drops the car and ends.
 
 Game bugs:
 - Tail light damage reads the wrong light.
@@ -301,7 +306,8 @@ that averted a crash says so.
 | `dialoglines` | on | cut list dialog lines past 128 characters |
 | `occluders` | on | no exterior occlusion |
 | `plates` | off | custom plates on bikes, boats, planes and trailers |
-| `windowed` | on | Alt+Enter switches to windowed mode |
+| `windowed` | on | crashes.asi's switch for the already-running check; that runs before scripts, so it changes nothing from here |
+| `altenter` | on | SA-MP's Alt+Enter switches between fullscreen and windowed (off: left to other mods) |
 | `background` | on | the game keeps running in the background and the pause menu |
 | `fogrestore` | on | the game's fog sent again after SA-MP leaves it stale |
 | `focusmenu` | off | the pause menu opens when the window gets focus back, as in single-player (SA-MP turns this off) |
@@ -325,6 +331,7 @@ that averted a crash says so.
 | `farsideparts` | on | a car's far-side parts drawn at any distance |
 | `parkedcol` | on | a parked car standing still skips the collision step |
 | `parkedcreep` | on | with `parkedcol`, a parked car creeping under 1e-6 for 10 frames is stopped and skipped too |
+| `parkedctl` | off | a settled parked car over 100 m away is updated 30 times a second, not every frame (not yet tested in game) |
 | `skygrad` | on | the sky drawn dithered, without colour bands |
 | `widesky` | on | the sky widens with the FOV |
 | `mirroraa` | on | mirrors work with anti-aliasing on |

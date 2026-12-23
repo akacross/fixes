@@ -1406,9 +1406,9 @@ seven ids are read; the read offset is put back afterwards.
 
 | RPC | id | check | otherwise |
 |---|---|---|---|
-| ApplyAnimation | 86 | library name 1-15 bytes, animation name 1-24 | dropped |
+| ApplyAnimation | 86 | library name 1-15 bytes, animation name 1-24, both whole in the RPC | dropped |
 | ApplyActorAnimation | 173 | the same | dropped |
-| InitMenu | 76 | menu id < 128, column flag 0 or 1, every 32-byte line (title, headers, rows) holds its terminator, at most 12 rows per column | dropped |
+| InitMenu | 76 | menu id < 128, column flag 0 or 1, every 32-byte line (title, headers, rows) holds its terminator, at most 12 rows per column, every field whole in the RPC | dropped |
 | ShowDialog | 61 | list styles (2, 4, 5): lines at most 128 characters; tablists (4, 5) per cell | cut, the rest passes |
 | SetPlayerPos, SetPlayerPosFindZ | 12, 13 | x, y, z are numbers; \|x\|, \|y\| at most 20000, \|z\| at most 1000000 | dropped |
 | SetVehiclePos | 159 | the same, after the vehicle id | dropped |
@@ -1422,6 +1422,9 @@ far off the map puts the ped or vehicle where the streamer and collision
 code fail (InvalidPositionFix.lua's check). Its limits are the world's
 absolute ones, not SetWorldBounds': a server may teleport a player outside
 those, and stale bounds from the last server would drop valid teleports.
+An RPC that ends before a field it needs is dropped: RakNet leaves a field
+it can't read whole unwritten, so SA-MP's handler keeps whatever its stack
+buffer held, while the bitstream functions read the field as 0.
 
 **Changed from MiTurboFix.**
 
@@ -1448,7 +1451,17 @@ to 12 rows, list, tablist (rows of 360 characters, no cell over 128),
 message-box and input dialogs, and an RPC that is not one of the seven.
 Teleports on the map (player, find-Z, vehicle, just inside the limits) pass
 untouched; NaN and off-world ones are dropped with the read offset back, and
-`/fixes` counts them. Bad animation, menu and dialog data is not tested yet.
+`/fixes` counts them. Bad data: names of 0, 16 and 25 bytes, menu id 128,
+column flags past 1, unterminated titles, headers and rows, 13 and 255 rows,
+and RPCs cut short (inside the column flag, before the row count, before the
+last row, inside an animation name) are dropped; list lines and tablist cells past 128 are cut
+to their first 128 characters, the header untouched; then 6000 random broken
+RPCs, each judged by its own parser of what SA-MP's buffers take. The
+stand-in bitstream reads a short field as 0 whole, as moonsamp's does.
+
+`tests/fixes_rpc_stress.lua` runs the same on SAMPFUNCS's (or moonsamp's) own
+bitstreams in the game, through `EXPORTS.checkRpc`, which counts and logs
+nothing and never hands the RPC to SA-MP; it also times the largest dialogs.
 
 ## 28. The game timer as a float
 
@@ -1737,7 +1750,7 @@ crashes.cfg except where noted):
 | noclouds | on | 0x53E1B4, the cloud render call |
 | noflashes | off | 0x7000E0 ret (crashes.asi's default is on; the user's cfg keeps flashes) |
 | nosound, novehiclelighting, nospecular, notargetblip, nointeriorreflections, nopostfx | off | 0x507750, 0x5D9A8F, 0x5D9ABE, 0x53E1EC, 0x555854, 0x53E227 |
-| windowed | on | 0x74872D, Alt+Enter windowed mode |
+| windowed | on | 0x74872D, WinMain's already-running check (`call 0x7468E0`). It runs before any script, so from fixes it changes nothing; Alt+Enter is SA-MP's, see `altenter` below |
 | background | on | 0x53E9B3 and 0x561AF6: the game keeps running unfocused and in the pause menu |
 | nosoftshadows (ours) | off | ret at 0x707B40 (peds, cutscene objects), 0x707CA0 (real-time shadows), 0x70C750 (poles); vehicles at their `StoreShadowForVehicle` calls 0x6ABCF5, 0x6BD667, 0x6C0B21, 0x6C58A0, 0x6CA73A (car, bike, BMX, helicopter, plane), as crashfix's `shadow` row holds its entry. With `volshadows` on, vehicles lose those too |
 
@@ -1746,6 +1759,17 @@ another mod redirected at one of these sites is that mod's: SilentPatch
 redirects the windowed-mode call at 0x74872D, so with it installed
 `windowed` stands down and SilentPatch's own windowed mode is the one that
 works.
+
+**altenter** (on): Alt+Enter is SA-MP's. Its window procedure, on
+WM_SYSKEYUP with VK_RETURN, flips the current video mode's windowed flag
+(0xC97C48, +0x10 of the 20-byte entry) and calls 0x745C70 to reset the
+device. Off NOPs that call (`cmp esi, 0Dh` / `jne` / `call`, the call at
+R1 0x5E1CC, R2 0x5E29C, R3 0x6156C, R4 0x61C9C, R5 0x61CDC, DL 0x6175C), so
+Alt+Enter is left to other mods, such as a launcher's display setting.
+Under DXVK, pressing it twice crashed with a stack overflow (2026-12-04):
+DXVK hooks the window procedure in fullscreen and can't unhook under later
+subclasses, so back in fullscreen its old stub calls the top of the chain.
+moonsamp 0.12.1 breaks that ring; see its CHANGELOG.
 
 **Not ported:** fast loading and the intro/legal skips, multiple instances
 and the main.scm skip (all run before any script: they need an ASI); the
@@ -1835,6 +1859,7 @@ that thunk.
 | followtask | 0x523E6B | `CCam::Process_FollowPed_SA` asks the followed ped for its active primary task (0x681720) and reads its type without a null check: spectating a ped with none faulted every frame (SA-MP swallowed it as s007, 512 times on 2026-11-18, and the camera was left half done). With none it goes on past the use-gun check (0x523EA0), as for another task |
 | chokesrc | 0x4C0403 | `CEventHandler::ComputeDamageResponse` (0x4C0170): a spray can, extinguisher or tear gas hurting a ped reads the source ped's intelligence (`[ebp+47Ch]`) without a null check, so damage whose ped is gone (a gas cloud outliving the player who threw it) faults. With no source ped it skips the choke (0x4C05B9), as MTA's `FixTearGasCrash` (`CMultiplayerSA_1.3.cpp`, missed in the first review) and gta-reversed do |
 | soundlen | 0x4EF33D | `CAESound::UpdatePlayTime` (0x4EF2E0) wraps a looping sound's play time with `idiv` by its length, which is 0 for a missing or empty sound: an integer divide by zero. A length of 0 puts the time at the loop's start, as gta-reversed's `AESound_UpdatePlayTime_DivisionByZero` does |
+| entertimed, setpedin | 0x63AEF8, 0x64B950 | SA-MP enters a remote player as driver with `CTaskComplexEnterCarAsDriverTimed` (3000 ms), which warps the ped in with `CTaskSimpleCarSetPedInAsDriver` once the time is up. On 2026-12-08 the task's vehicle (a Sultan 1.6 km away) was deleted with the task's reference lost, so the task kept the freed pointer, made the warp task with it, and `CCarEnterExit::AddInCarAnim` called through the destructed vtable (EIP 0x65, `[esp]` 0x64F73B). The reference pool was not full. A vehicle the vehicle pool no longer holds is dropped: `ControlSubTask` returns no subtask as for none (0x63AF00), and `ProcessPed` ends before it puts the ped in (it would fault on a null vehicle too) |
 
 **SA-MP moves the model infos.** SA-MP R5 copies
 `CModelInfo::ms_modelInfoPtrs` (0xA9B0C8) to its own 65535-entry array and
@@ -3252,3 +3277,71 @@ already.
 bits kept, the sweep skips free slots and other models, and a model drawn
 last already keeps its objects as they were. With no model info array, the
 fix refuses.
+
+## 65. SA-MP's chat line shift (0.27.12, not an option)
+
+**Symptom.** About 13 s after launch the game dies with an access violation
+at samp.dll+0x64026 (R1), reading the first byte of a page, while SA-MP adds
+its first chat line ("SA-MP 0.3.7 Started"). Seen once under Wine, on
+2026-12-05.
+
+**Cause.** Every SA-MP build's `CChat::AddEntry` (samp+0x64010 on R1) moves
+its 100 lines (0xFC bytes each, from +0x132) up one with `rep movsd`, then
+writes the new line into the last slot (+0x62A6). The count, 0x189C dwords,
+is 100 lines starting from the second, so it reads one line past the array,
+to +0x649E. That is about 180 bytes past the chat's heap block (about
+0x63F8). On Windows those bytes are the next heap block. Under Wine the block
+can end a committed region, and then the read faults. Which launches hit it
+depends on where the heap places the chat.
+
+**Fix.** The count becomes 0x185D (99 lines). The same lines move, and the
+last one is written right after, as before. The site is found by its shape
+(`lea edi,[ebp+132h]; lea esi,[ebp+22Eh]; mov ecx,189Ch; rep movsd`), once
+in each of R1, R2, R3, R3-1, R4, R5 and DL. It goes in first thing in
+`main` and again once SA-MP is available, since the chat shifts its first
+line before `isSampAvailable` is true. Another count there (a mod that
+resizes the chat) is left alone, and so is a shape found twice.
+
+**Tests.** `fixes_test.lua`: patched at two bases with nothing else changed,
+asked again without writing, already 99 lines left as is, another count and
+a missing `rep movsd` left alone, missing, twice and unmapped `.text` not
+patched, and no samp.dll yet returns false for `main` to ask again.
+
+## 66. Far parked cars' control at 30 Hz (option parkedctl)
+
+Off by default until tested in game. `CAutomobile::ProcessControl` (0x6B1880)
+runs for every car on the moving list every frame. For an abandoned car
+settled on fake physics (`m_nFakePhysics`, +0xB8, at 10) it takes the
+`SkipPhysics` path: speeds stay zero and nothing moves. It still costs about
+4 us a car: drift's `world.log` on 2026-12-12 had 43-61 such cars over 100 m
+in LS at 0.16-0.26 ms a frame, the largest single row of `CWorld::Process`.
+
+`parkedctl` (6 bytes at the entry, `sub esp, 0D8h`, in `parked.c`) runs such
+a car once per 1.6667 of `CTimer::ms_fTimeStep` (a 30 fps frame of game
+time, the remainder carried) and returns at once in between. The car must be
+in the vehicle pool, abandoned (status 4), an automobile (`m_nVehicleType`
++0x590 is 0: no heli, plane, quad, monster truck or trailer), on fake physics,
+with no driver (+0x460), not towed or towing (+0x4C4, +0x4C8), no alarm
+sounding (+0x45C), health at least 300 (+0x4C0, so it is not about to burn),
+no damage to take (+0xD8), not flagged to be processed even if stationary
+(+0x40 & 0x880), all twelve speeds zero, and over 100 m from both the player's
+ped (0xB6F5F0) and the camera (0xB6F028). A car that stops meeting any of
+these runs every frame again; one newly met starts at a phase set by its pool
+slot, so the far cars do not all run in the same frame. A second call in one
+frame is passed on.
+
+What a run skips for those frames: `ProcessCarAlarm` (none sounding),
+`UpdateClumpAlpha` (a far car that just streamed in fades at the stock 30 fps
+rate), the vehicle's audio service and `VehicleDamage` with no damage to take.
+Bikes (`CBike::ProcessControl`) are not covered.
+
+`CrashFix_ParkedCtl(0)` and `(1)` count skips and runs; with `drift` on,
+world.log's parked line gains `far control skipped N, run N` a frame.
+
+**Tests.** `crashfix_dll_test.c` (`parkedctl_test`, the body past the hook
+replaced by a stand-in): 150 m away at 250 fps it runs 9 times in 80 frames
+(16 timesteps); a second call in a frame, a player's car, a wreck, a heli, a
+count of 9, a driver, towed, towing, an alarm, health 200, damage, the
+stationary flag, a move or friction speed, 80 m away, near the camera, and a
+car outside the pool all take the game's path every frame; out, the entry is
+stock.

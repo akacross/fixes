@@ -1077,6 +1077,100 @@ static int parked_calls;
 static void *parked_this;
 static void __attribute__((thiscall)) parked_game(void *e) { parked_calls++; parked_this = e; }
 
+/* parkedctl: CAutomobile::ProcessControl's body past the hook replaced by a stand-in */
+static int ctl_calls;
+static void __attribute__((thiscall)) ctl_game(void *e) { (void)e; ctl_calls++; }
+
+static void parkedctl_test(void)
+{
+    printf("== a far parked car's ProcessControl at 30 Hz (parkedctl)\n");
+    int k = find("parkedctl");
+    int was = CrashFix_Installed(k);
+    ok(CrashFix_Install(k, NULL) >= 1 && CrashFix_Installed(k), "in on the stock entry");
+    uint8_t keep[11], jmp[11] = {0x81, 0xC4, 0xD8, 0x00, 0x00, 0x00, 0xE9};   /* add esp, 0D8h; jmp */
+    memcpy(keep, (void *)0x6B1886, 11);
+    *(uint32_t *)(jmp + 7) = (uint32_t)ctl_game - (0x6B1886 + 11);
+    write_code(0x6B1886, jmp, 11);
+    static uint8_t cars[2][0xA18], flags[2];
+    static struct { void *objects; uint8_t *flags; int size, first; } pool;
+    void *saved_pool = *(void **)0xB74494, *saved_ped = *(void **)0xB6F5F0;
+    float saved_cam[3], saved_step = *(float *)0xB7CB5C;
+    uint32_t saved_frame = *(uint32_t *)0xB7CB4C, saved_cam_matrix = *(uint32_t *)(0xB6F028 + 0x14);
+    memcpy(saved_cam, (void *)(0xB6F028 + 4), 12);
+    pool.objects = cars, pool.flags = flags, pool.size = 2;
+    *(void **)0xB74494 = &pool;
+    static uint8_t ped[0x800];
+    *(void **)0xB6F5F0 = ped;                                           /* the player at 0,0,0 */
+    *(uint32_t *)(0xB6F028 + 0x14) = 0;                                 /* the camera there too */
+    memset((void *)(0xB6F028 + 4), 0, 12);
+    uint8_t *car = cars[0];
+    #define CTL_PARKED() do { memset(car, 0, 0xA18); car[0x36] = 2 | (4 << 3); car[0xB8] = 10; \
+        *(float *)(car + 0x4C0) = 1000.0f; *(float *)(car + 4) = 150.0f; } while (0)
+    #define CTL_CALL() ((void (__attribute__((thiscall)) *)(void *))0x6B1880)(car)
+    CTL_PARKED();
+    *(float *)0xB7CB5C = 0.2f;                                          /* 250 fps */
+    int runs = 0;
+    uint32_t skips0 = CrashFix_ParkedCtl(0), runs0 = CrashFix_ParkedCtl(1);
+    for (int f = 0; f < 80; f++) {
+        *(uint32_t *)0xB7CB4C = 1000 + f;
+        ctl_calls = 0;
+        CTL_CALL();
+        runs += ctl_calls;
+    }
+    ok(runs == 9, "150 m away, parked, 80 frames at 250 fps (16 timesteps): run 9 times, once per 1.6667 (30 Hz)");
+    ok(CrashFix_ParkedCtl(1) - runs0 == (uint32_t)runs && CrashFix_ParkedCtl(0) - skips0 == 80u - runs, "runs and skips counted");
+    *(uint32_t *)0xB7CB4C = 1079;
+    ctl_calls = 0;
+    CTL_CALL();
+    ok(ctl_calls == 1, "a second call in the same frame: the game's");
+    static const struct { int off, size; uint32_t val; const char *what; } C[] = {
+        {0x36, 1, 2 | (0 << 3), "a player's"}, {0x36, 1, 2 | (5 << 3), "a wreck"}, {0x590, 4, 3, "a heli"},
+        {0xB8, 1, 9, "not yet on fake physics"}, {0x460, 4, 1, "a driver"}, {0x4C4, 4, 1, "being towed"},
+        {0x4C8, 4, 1, "towing"}, {0x45C, 2, 500, "its alarm sounding"}, {0x4C0, 4, 0x43480000, "health 200"},
+        {0xD8, 4, 0x3F800000, "damage to take"}, {0x40, 4, 0x800, "processed even if stationary"},
+        {0x48, 4, 0x3A83126F, "moving"}, {0x64, 4, 0x3A83126F, "a friction speed"}, {4, 4, 0x42A00000, "80 m away"},
+    };
+    int each = 1;
+    for (size_t i = 0; i < sizeof C / sizeof C[0]; i++) {
+        int game = 0;
+        for (int f = 0; f < 4; f++) {
+            CTL_PARKED();
+            memcpy(car + C[i].off, &C[i].val, C[i].size);
+            *(uint32_t *)0xB7CB4C = 2000 + 10 * (int)i + f;
+            ctl_calls = 0;
+            CTL_CALL();
+            game += ctl_calls;
+        }
+        if (game != 4) { each = 0; printf("  skipped: %s\n", C[i].what); }
+    }
+    ok(each, "a car driven, wrecked, not an automobile, moving, damaged, alarmed, towing or near: every frame");
+    CTL_PARKED();
+    *(float *)(0xB6F028 + 4) = 140.0f;                                  /* the camera 10 m from it */
+    runs = 0;
+    for (int f = 0; f < 8; f++) {
+        *(uint32_t *)0xB7CB4C = 3000 + f;
+        ctl_calls = 0;
+        CTL_CALL();
+        runs += ctl_calls;
+    }
+    ok(runs == 8, "far from the player but near the camera: every frame");
+    static uint8_t loose[0xA18];
+    car = loose;
+    CTL_PARKED();
+    *(uint32_t *)0xB7CB4C = 4000;
+    ok(cf_parked_ctl(car) == 0, "far and parked but not in the vehicle pool: the game's");
+    #undef CTL_PARKED
+    #undef CTL_CALL
+    *(void **)0xB74494 = saved_pool, *(void **)0xB6F5F0 = saved_ped;
+    *(float *)0xB7CB5C = saved_step, *(uint32_t *)0xB7CB4C = saved_frame;
+    *(uint32_t *)(0xB6F028 + 0x14) = saved_cam_matrix;
+    memcpy((void *)(0xB6F028 + 4), saved_cam, 12);
+    write_code(0x6B1886, keep, 11);
+    CrashFix_Uninstall(k);
+    ok(!memcmp((void *)0x6B1880, file_at(0x6B1880), 16), "out: the entry stock");
+    if (was) CrashFix_Install(k, NULL);
+}
+
 static void parked_test(void)
 {
     printf("== a parked car's collision skipped (parkedcol)\n");
@@ -1776,6 +1870,45 @@ __declspec(dllexport) int __cdecl run(void)
         call_site(hook_of("followtask"), (uint32_t)task, 0, 0, 0);
         unret(0x523E72);
         ok(site_ret == 0x2BD && averted("followtask") == 1, "a task: its type asked, as the game does");
+    }
+
+    printf("== an enter-car task whose vehicle was deleted (entertimed, setpedin)\n");
+    {
+        typedef uint32_t (__attribute__((thiscall)) *ControlFn)(void *task, void *ped);
+        typedef uint8_t (__attribute__((thiscall)) *SetPedInFn)(void *task, void *ped);
+        static uint8_t vehicles[2][0xA18], flags[2] = {0x00, 0x80};
+        static struct { void *objects; uint8_t *flags; int size, first; } pool;
+        pool.objects = vehicles, pool.flags = flags, pool.size = 2;
+        void *saved_pool = *(void **)0xB74494;
+        *(void **)0xB74494 = &pool;
+        static uint8_t ped[0x7C4];
+        static uint32_t timed[10];
+        ControlFn control = (ControlFn)0x63AEE0;
+        timed[2] = 0x5678;                              /* the subtask */
+        timed[3] = (uint32_t)vehicles[0];
+        ok(control(timed, ped) == 0x5678 && timed[3] == (uint32_t)vehicles[0] && averted("entertimed") == 0,
+           "a live vehicle: the subtask goes on");
+        timed[3] = (uint32_t)vehicles[1];
+        ok(control(timed, ped) == 0 && timed[3] == 0 && averted("entertimed") == 1,
+           "a freed slot: dropped, no subtask, counted");
+        ok(control(timed, ped) == 0 && averted("entertimed") == 1, "none: no subtask, as the game does");
+
+        static uint32_t setin[8];
+        SetPedInFn process = (SetPedInFn)0x64B950;
+        setin[4] = (uint32_t)vehicles[1];
+        ok(process(setin, ped) == 1 && setin[4] == 0 && averted("setpedin") == 1,
+           "a freed slot: done, the ped not put in, counted");
+        ok(process(setin, ped) == 1 && averted("setpedin") == 2, "none: done");
+        static const uint8_t stub[8] = {0x83, 0xC4, 0x04, 0xB0, 0x07, 0xC2, 0x04, 0x00};  /* add esp, 4; mov al, 7; ret 4 */
+        uint8_t code[8];
+        memcpy(code, (void *)0x64B958, 8);
+        memcpy((void *)0x64B958, stub, 8);
+        setin[4] = (uint32_t)vehicles[0];
+        uint8_t r = process(setin, ped);
+        memcpy((void *)0x64B958, code, 8);
+        ok(r == 7 && setin[4] == (uint32_t)vehicles[0] && averted("setpedin") == 2,
+           "a live vehicle: on into the game's code");
+        *(void **)0xB74494 = saved_pool;
     }
 
     printf("== a choking weapon with no source ped (chokesrc)\n");
@@ -2825,6 +2958,7 @@ __declspec(dllexport) int __cdecl run(void)
     stream_test(path);
     draw_test();
     parked_test();
+    parkedctl_test();
     carstill_test();
     phase_test();
 

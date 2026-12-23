@@ -1,5 +1,5 @@
 script_name("fixes")
-script_version("0.27.11")
+script_version("0.27.13")
 
 -- /perf (akacross.perf): first, so it sees this script's waits and handlers. Inert until /perf.
 do local ok, perf = pcall(require, 'akacross.perf'); if ok then perf.setup{env = getfenv(1)} end end
@@ -86,7 +86,11 @@ local sampFallback = {
     RemoveBuildingStore  = {['DLR1'] = 0x9D22F, ['R1'] = 0x98D8F, ['R3'] = 0x9CCDF, ['R5'] = 0x9D3EF},
     RemoveBuildingLookup = {['DLR1'] = 0x9CAF8, ['R1'] = 0x98A08, ['R3'] = 0x9C958, ['R5'] = 0x9D068},
     -- The scrollbar thumb drag's first division (fixDialogScrollbar()).
-    ScrollbarDragDivide  = {['DLR1'] = 0x8848B, ['R1'] = 0x843EB, ['R3'] = 0x882FB, ['R5'] = 0x88A0B}
+    ScrollbarDragDivide  = {['DLR1'] = 0x8848B, ['R1'] = 0x843EB, ['R3'] = 0x882FB, ['R5'] = 0x88A0B},
+    -- The window procedure's call to SA-MP's fullscreen/windowed toggle on
+    -- WM_SYSKEYUP VK_RETURN (setSampAltEnter()); R3 and R3-1 agree.
+    AltEnterCall = {['DLR1'] = 0x6175C, ['R1'] = 0x5E1CC, ['R2'] = 0x5E29C, ['R3'] = 0x6156C,
+                    ['R4'] = 0x61C9C, ['R5'] = 0x61CDC}
 }
 
 local F1_BLOCK_SIZE = 28    -- the VK_F1 polling block
@@ -471,6 +475,44 @@ local function bytesToHex(t)
     local out = {}
     for i = 1, #t do out[i] = string.format("%02X", t[i]) end
     return table.concat(out, " ")
+end
+
+--------------------------------------------------------------------------------
+-- SA-MP's Alt+Enter
+--------------------------------------------------------------------------------
+-- SA-MP's window procedure flips the video mode's windowed flag on Alt+Enter
+-- and resets the device (0x745C70). Off NOPs that call (`cmp esi, 0Dh` /
+-- `jne` / `call toggle`), leaving Alt+Enter to other mods. Only ever between
+-- the call and five NOPs.
+-- A block, not new locals: this chunk is at Lua's 200-local limit.
+do
+    local ALT_ENTER_CALL = {0xE8, 0x2F, 0xF6, 0xFF, 0xFF}
+    local ALT_ENTER_OFF  = {0x90, 0x90, 0x90, 0x90, 0x90}
+
+    function setSampAltEnter(on)
+        local va, how, why = resolveSamp("AltEnterCall")
+        if not va then
+            log("[fixes] SA-MP's Alt+Enter switch is not supported: " .. tostring(why))
+            return false
+        end
+        local found = readBytes(va - 9, 14)
+        if not found or found[1] ~= 0x83 or found[2] ~= 0xFE or found[3] ~= 0x0D then
+            log(("[fixes] refusing SA-MP's Alt+Enter call at 0x%X via %s: no `cmp esi, 0Dh` before it"):format(va, how), "warn")
+            return false
+        end
+        local want, other = on and ALT_ENTER_CALL or ALT_ENTER_OFF, on and ALT_ENTER_OFF or ALT_ENTER_CALL
+        local site = {unpack(found, 10, 14)}
+        if bytesEqual(site, want) then return true end
+        if not bytesEqual(site, other) then
+            log(("[fixes] refusing SA-MP's Alt+Enter call at 0x%X: found %s"):format(va, bytesToHex(site)), "warn")
+            return false
+        end
+        for i = 1, 5 do memory.setuint8(va + i - 1, want[i], true) end
+        local verified = bytesEqual(readBytes(va, 5), want)
+        log(("[fixes] SA-MP's Alt+Enter %s on SAMP %s via %s: 0x%X -- %s"):format(on and "back on" or "off",
+            getSampVersion(), how, va, verified and "5 bytes written" or "WRITE DID NOT STICK"), verified and "info" or "warn")
+        return verified
+    end
 end
 
 -- The file name of the module holding `va`, or nil.
@@ -1124,6 +1166,9 @@ local OPTIONS = {
     parkedcreep = {default = true,
         label = "with parkedcol, a car still for 10 frames whose speeds are all under 1e-6 (a creep) is skipped too",
         apply = function(on) return setCrashFixParkedCreep(on) and 1 or 0, 0 end},
+    parkedctl = {default = false,
+        label = "a parked car over 100 m away is updated once per 30 fps frame, not every frame (CAutomobile::ProcessControl)",
+        apply = function() return fixCrashes("game"), 0 end},
     skygrad = {default = true, label = "the sky's gradient dithered, so it shows no colour bands (as skygrad.asi)",
         apply = function() return fixCrashes("game"), 0 end},
     noheathaze = {default = true, label = "no heat haze"},
@@ -1137,7 +1182,10 @@ local OPTIONS = {
     nopostfx = {default = false, label = "no post effects"},
     novsyncreset = {default = true,
         label = "the Frame Limiter and loading screens do not reset the device for vsync (a failed reset crashed at 0x7F9A3C)"},
-    windowed = {default = true, label = "Alt+Enter switches to windowed mode"},
+    windowed = {default = true, label = "no already-running check (crashes.asi's \"windowed\" key; WinMain runs it before scripts, so it does nothing from here)"},
+    altenter = {default = true,
+        label = "SA-MP's Alt+Enter switches between fullscreen and windowed (off: left to other mods, such as a launcher's display setting)",
+        apply = function(on) return setSampAltEnter(on) and 1 or 0, 0 end},
     poollimits = {default = true,
         label = "bigger pools (90000 buildings, 101500 collisions, 7500 object instances...) through poollimits.asi beside gta_sa.exe, from the next launch",
         apply = function(on) fixPoolLimits(on); return 1, 0 end},
@@ -2014,6 +2062,65 @@ function fixDialogScrollbar()
     log(string.format("[fixes] dialog scrollbar drag on SAMP %s via %s: 0x%X (rva 0x%X) tests its divisors (stub 0x%X) -- %s",
         getSampVersion(), how, va, va - getModuleHandle("samp.dll"), stub,
         verified and "no divide by zero on a list that does not scroll" or "WRITE DID NOT STICK"),
+        verified and "info" or "warn")
+    return verified
+end
+end
+
+--------------------------------------------------------------------------------
+-- The chat's line shift
+--------------------------------------------------------------------------------
+-- Every SA-MP build's CChat::AddEntry moves its 100 lines (0xFC bytes each,
+-- from +132h) up one before writing the new line into the last (+62A6h):
+--   8D BD 32 01 00 00   lea edi, [ebp+132h]
+--   8D B5 2E 02 00 00   lea esi, [ebp+22Eh]
+--   B9 9C 18 00 00      mov ecx, 189Ch     ; 100 lines' dwords
+--   F3 A5               rep movsd
+-- 100 lines from the second reads one line past the array and about 180
+-- bytes past the chat's heap block. Under Wine that block can end a
+-- committed region, and the first line ("SA-MP 0.3.7 Started") faults at
+-- the rep movsd (samp.dll+0x64026 on R1). 99 lines (185Dh) moves the same
+-- lines; the last is written right after. The site is scanned, so every
+-- build is covered.
+do   -- a block: the chunk is at Lua's 200 locals
+local CS = {
+    SHAPE = "8D BD 32 01 00 00 8D B5 2E 02 00 00 B9",
+    STOCK = 0x189C, FIXED = 0x185D,
+    va = nil,
+}
+
+function fixChatShift()
+    if CS.va then return true end
+    local base = getModuleHandle("samp.dll")
+    if not base or base == 0 then return false end
+    local ok, sections = pcall(moduleSections, base)
+    if not ok then
+        log("[fixes] the chat shift fix: samp.dll's sections are unreadable", "warn")
+        return false
+    end
+    local shape = string.char(unpack(hexBytes(CS.SHAPE)))
+    local at = findInSections(sections, true, shape)
+    if not at or findInSections(sections, true, shape, at + 1) then
+        log("[fixes] the chat shift fix: " .. (at and "the shift is in samp.dll twice" or "no chat shift in samp.dll")
+            .. "; not patching", "warn")
+        return false
+    end
+    local imm = at + #shape
+    local count = readU32(imm)
+    if readU8(imm + 4) ~= 0xF3 or readU8(imm + 5) ~= 0xA5 then
+        log(string.format("[fixes] the chat shift at 0x%X is not followed by rep movsd; left alone", at), "warn")
+        return false
+    end
+    if count ~= CS.STOCK and count ~= CS.FIXED then
+        log(string.format("[fixes] the chat shift at 0x%X moves 0x%X dwords (another mod's chat size); left alone", at, count))
+        return false
+    end
+    if count == CS.STOCK then writeCode(imm, u32bytes(CS.FIXED)) end
+    local verified = readU32(imm) == CS.FIXED
+    if verified then CS.va = imm end
+    log(string.format("[fixes] chat shift on SAMP %s: 0x%X (rva 0x%X) moves 99 lines, not 100 -- %s",
+        getSampVersion(), imm, imm - base,
+        verified and "no read past the chat's memory" or "WRITE DID NOT STICK"),
         verified and "info" or "warn")
     return verified
 end
@@ -3596,6 +3703,8 @@ pcall(ffi.cdef, [[
     void CrashFix_SetGlassSort(int on);
     void CrashFix_SetParkedCreep(int on);
     uint32_t CrashFix_ParkedCreeps(void);
+    uint32_t CrashFix_ParkedCtl(int i);
+    uint32_t CrashFix_ParkedCtlWhy(int i);
     int CrashFix_Install(int i, uint32_t* found);
     int CrashFix_Uninstall(int i);
     int CrashFix_Installed(int i);
@@ -3641,7 +3750,7 @@ end
 -- What a hook is by its option: "crash", "glass", "ped", "sky", "stream", "draw" or "frame" (the frame-rate fixes)
 local crashFixKind
 do
-    local kinds = {crashfix = "crash", glasslist = "glass", glassdepth = "glass", pedmatrix = "ped", skygrad = "sky", widesky = "sky", mirroraa = "sky", streamtime = "stream", parkedcol = "parked",
+    local kinds = {crashfix = "crash", glasslist = "glass", glassdepth = "glass", pedmatrix = "ped", skygrad = "sky", widesky = "sky", mirroraa = "sky", streamtime = "stream", parkedcol = "parked", parkedctl = "parked",
         drawcount = "draw"}
     function crashFixKind(option) return kinds[option] or "frame" end
 end
@@ -4234,14 +4343,24 @@ local RPC_KIND = {[RPC_APPLY_ANIM] = "anim", [RPC_APPLY_ACTOR_ANIM] = "anim",
 
 local function skipBytes(bs, n) if n > 0 then raknetBitStreamIgnoreBits(bs, n * 8) end end
 
+-- SA-MP reads a field the RPC is too short for as whatever its buffer held,
+-- so an RPC that ends before a field it needs is dropped.
+local function holds(bs, n) return raknetBitStreamGetNumberOfUnreadBits(bs) >= n * 8 end
+local function cutOff(bs)
+    return ("data cut off after %d bytes"):format(math.floor(raknetBitStreamGetNumberOfBitsUsed(bs) / 8))
+end
+
 -- nil, or what is wrong with the animation's names
 local function checkAnimation(bs)
+    if not holds(bs, 3) then return cutOff(bs) end
     raknetBitStreamIgnoreBits(bs, 16)                       -- player or actor id
     local lib = raknetBitStreamReadInt8(bs)
     if lib < 1 or lib > ANIM_LIB_MAX then return ("a library name of %d bytes"):format(lib) end
+    if not holds(bs, lib + 1) then return cutOff(bs) end
     skipBytes(bs, lib)
     local name = raknetBitStreamReadInt8(bs)
     if name < 1 or name > ANIM_NAME_MAX then return ("an animation name of %d bytes"):format(name) end
+    if not holds(bs, name) then return cutOff(bs) end
 end
 
 -- nil and the coordinates, or what is wrong with the position
@@ -4265,17 +4384,21 @@ end
 
 -- nil, or what is wrong with the menu
 local function checkMenu(bs)
+    if not holds(bs, 5 + MENU_LINE) then return cutOff(bs) end
     local id = raknetBitStreamReadInt8(bs)
     if id >= MENU_MAX then return ("menu id %d"):format(id) end
     local two = raknetBitStreamReadInt32(bs)
     if two ~= 0 and two ~= 1 then return ("a column flag of %d"):format(two) end
     if not menuLineOk(bs) then return "an unterminated title" end
+    if not holds(bs, 4 * (3 + two) + 4 * (1 + MENU_ITEMS)) then return cutOff(bs) end
     skipBytes(bs, 4 * (3 + two))                            -- x, y, the column widths
     skipBytes(bs, 4 * (1 + MENU_ITEMS))                     -- enabled, and each row's
     for column = 1, 1 + two do
+        if not holds(bs, MENU_LINE + 1) then return cutOff(bs) end
         if not menuLineOk(bs) then return ("an unterminated header in column %d"):format(column) end
         local rows = raknetBitStreamReadInt8(bs)
         if rows > MENU_ITEMS then return ("%d rows in column %d"):format(rows, column) end
+        if not holds(bs, MENU_LINE * rows) then return cutOff(bs) end
         for row = 1, rows do
             if not menuLineOk(bs) then return ("an unterminated row %d in column %d"):format(row, column) end
         end
@@ -4316,55 +4439,79 @@ local function cutDialogLines(bs)
     return cut, longest
 end
 
-local function noteRpc(kind, text)
-    rpcCounts[kind] = rpcCounts[kind] + 1
-    if rpcCounts[kind] <= RPC_LOGGED then
-        log("[fixes] " .. text .. (rpcCounts[kind] == RPC_LOGGED and " (further ones are only counted)" or ""), "warn")
-    end
-end
+do
+    local rpcQuiet = false                              -- EXPORTS.checkRpc: nothing counted or logged
 
--- false drops the RPC
-local function screenRpc(id, bs)
-    if id == RPC_APPLY_ANIM or id == RPC_APPLY_ACTOR_ANIM then
-        local why = checkAnimation(bs)
-        if why then
-            noteRpc("anim", ("dropped a server %s animation with %s"):format(
-                id == RPC_APPLY_ANIM and "player" or "actor", why))
-            return false
-        end
-    elseif id == RPC_INIT_MENU then
-        local why = checkMenu(bs)
-        if why then
-            noteRpc("menu", "dropped a server menu with " .. why)
-            return false
-        end
-    elseif id == RPC_SET_PLAYER_POS or id == RPC_SET_PLAYER_POS_FIND_Z or id == RPC_SET_VEHICLE_POS then
-        local vehicle = id == RPC_SET_VEHICLE_POS and raknetBitStreamReadInt16(bs)
-        local why, x, y, z = checkPosition(bs)
-        if not why and not vehicle then PG.noteTeleport(x, y, z) end
-        if why and options.rpcpositions ~= false then
-            noteRpc("pos", ("dropped a server teleport of %s to %s"):format(
-                vehicle and ("vehicle " .. vehicle) or "the player", why))
-            return false
-        end
-    elseif id == RPC_SHOW_DIALOG and options.dialoglines ~= false then
-        local cut, longest = cutDialogLines(bs)
-        if cut then
-            noteRpc("dialog", ("cut %d dialog line(s) to %d characters (the longest had %d)"):format(
-                cut, DIALOG_LINE_MAX, longest))
+    local function noteRpc(kind, text)
+        if rpcQuiet then return end
+        rpcCounts[kind] = rpcCounts[kind] + 1
+        if rpcCounts[kind] <= RPC_LOGGED then
+            log("[fixes] " .. text .. (rpcCounts[kind] == RPC_LOGGED and " (further ones are only counted)" or ""), "warn")
         end
     end
-    return true
-end
 
-function onReceiveRpc(id, bs)
-    if deathRpcIn then deathRpcIn(id, bs) end
-    if not RPC_KIND[id] then return end
-    local start = raknetBitStreamGetReadOffset(bs)
-    local ok, keep = pcall(screenRpc, id, bs)
-    raknetBitStreamSetReadOffset(bs, start)
-    if not ok then log("[fixes] RPC " .. id .. " check failed: " .. tostring(keep)) return end
-    if keep == false then return false end
+    -- false drops the RPC
+    local function screenRpc(id, bs)
+        if id == RPC_APPLY_ANIM or id == RPC_APPLY_ACTOR_ANIM then
+            local why = checkAnimation(bs)
+            if why then
+                noteRpc("anim", ("dropped a server %s animation with %s"):format(
+                    id == RPC_APPLY_ANIM and "player" or "actor", why))
+                return false
+            end
+        elseif id == RPC_INIT_MENU then
+            local why = checkMenu(bs)
+            if why then
+                noteRpc("menu", "dropped a server menu with " .. why)
+                return false
+            end
+        elseif id == RPC_SET_PLAYER_POS or id == RPC_SET_PLAYER_POS_FIND_Z or id == RPC_SET_VEHICLE_POS then
+            local vehicle = id == RPC_SET_VEHICLE_POS and raknetBitStreamReadInt16(bs)
+            local why, x, y, z = checkPosition(bs)
+            if not why and not vehicle and not rpcQuiet then PG.noteTeleport(x, y, z) end
+            if why and options.rpcpositions ~= false then
+                noteRpc("pos", ("dropped a server teleport of %s to %s"):format(
+                    vehicle and ("vehicle " .. vehicle) or "the player", why))
+                return false
+            end
+        elseif id == RPC_SHOW_DIALOG and options.dialoglines ~= false then
+            local cut, longest = cutDialogLines(bs)
+            if cut then
+                noteRpc("dialog", ("cut %d dialog line(s) to %d characters (the longest had %d)"):format(
+                    cut, DIALOG_LINE_MAX, longest))
+            end
+        end
+        return true
+    end
+
+    -- -> whether the check ran, and false to drop; the read offset is put back
+    local function checkRpcAt(id, bs)
+        local start = raknetBitStreamGetReadOffset(bs)
+        local ok, keep = pcall(screenRpc, id, bs)
+        raknetBitStreamSetReadOffset(bs, start)
+        return ok, keep
+    end
+
+    function onReceiveRpc(id, bs)
+        if deathRpcIn then deathRpcIn(id, bs) end
+        if not RPC_KIND[id] then return end
+        local ok, keep = checkRpcAt(id, bs)
+        if not ok then log("[fixes] RPC " .. id .. " check failed: " .. tostring(keep)) return end
+        if keep == false then return false end
+    end
+
+    -- The checks on a bitstream a script built (tests/fixes_rpc_stress.lua), never
+    -- handed to SA-MP: true passes (a dialog may have been cut in place), false
+    -- drops, nil and the error when the check failed.
+    EXPORTS = EXPORTS or {}
+    function EXPORTS.checkRpc(id, bs)
+        if not RPC_KIND[id] then return true end
+        rpcQuiet = true
+        local ok, keep = checkRpcAt(id, bs)
+        rpcQuiet = false
+        if not ok then return nil, tostring(keep) end
+        return keep ~= false
+    end
 end
 
 local function say(text)
@@ -5001,6 +5148,32 @@ function DRIFT.sample(now)
                 parts[#parts + 1] = string.format("creep zeroed %.2f", (creeps - DRIFT.parkedCreeps) / n)
             end
             DRIFT.parkedCreeps = creeps
+            local gotc, skips, runs = pcall(function()
+                return tonumber(crashFixLib.CrashFix_ParkedCtl(0)), tonumber(crashFixLib.CrashFix_ParkedCtl(1))
+            end)
+            if gotc and DRIFT.parkedCtl and (skips > DRIFT.parkedCtl[1] or runs > DRIFT.parkedCtl[2]) then
+                parts[#parts + 1] = string.format("far control skipped %.2f, run %.2f",
+                    (skips - DRIFT.parkedCtl[1]) / n, (runs - DRIFT.parkedCtl[2]) / n)
+            end
+            if gotc then DRIFT.parkedCtl = {skips, runs} end
+            pcall(function()                                                 -- why far cars are not taken
+                local names = {[0] = "taken", "status", "type", "fake physics", "driver", "towing", "alarm",
+                    "health", "damage", "flags", "speed", "not in pool", "fake 0", "fake 1-9", "fake over 10"}
+                local now, was, why = {}, DRIFT.parkedCtlWhy, {}
+                for i = 0, 14 do now[i] = tonumber(crashFixLib.CrashFix_ParkedCtlWhy(i)) end
+                for i = 0, 31 do now[32 + i] = tonumber(crashFixLib.CrashFix_ParkedCtlWhy(32 + i)) end
+                DRIFT.parkedCtlWhy = now
+                if not was then return end
+                for i = 0, 14 do
+                    if now[i] > was[i] then why[#why + 1] = string.format("%s %.2f", names[i], (now[i] - was[i]) / n) end
+                end
+                for i = 0, 31 do
+                    if now[32 + i] > was[32 + i] then
+                        why[#why + 1] = string.format("status %d %.2f", i, (now[32 + i] - was[32 + i]) / n)
+                    end
+                end
+                if #why > 0 then world[#world + 1] = "far cars a frame: " .. table.concat(why, ", ") end
+            end)
             if #parts > 0 then world[#world + 1] = "parked cars a frame: " .. table.concat(parts, ", ") end
         end)
         for _, line in ipairs(drawCounterIdle(n) or {}) do world[#world + 1] = line end
@@ -5652,6 +5825,9 @@ end
 function main()
     -- gta_sa.exe is mapped before any script runs: the code patches go in now
     -- (the video mode list, for one, is built long before SA-MP is up).
+    -- SA-MP's chat shifts its lines from the first one it prints, before
+    -- isSampAvailable: first, when samp.dll is already mapped.
+    fixChatShift()
     loadOptions()
     -- An option that is off: its sites go back to stock if an earlier run patched
     -- them.
@@ -5696,6 +5872,7 @@ function main()
     -- Past here we need the game and SA-MP actually initialised.
     while not isSampAvailable() do wait(0) end
     if poolNotice then say(poolNotice) end
+    noteFix("chat line shift", fixChatShift())
 
     -- First: a server sends its removed buildings as soon as it accepts the
     -- connection.
@@ -5747,6 +5924,11 @@ function main()
         noteFix("marker models drawn last", fixMarkerModels(true))
     else
         otherFixes[#otherFixes + 1] = {"marker models drawn last", "off (option markerdepth)"}
+    end
+    if options.altenter then
+        otherFixes[#otherFixes + 1] = {"SA-MP's Alt+Enter", "SA-MP's (option altenter)"}
+    else
+        noteFix("SA-MP's Alt+Enter off", setSampAltEnter(false))
     end
     if options.unfocused then
         noteFix("running unfocused", fixUnfocused(true))

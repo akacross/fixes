@@ -179,7 +179,9 @@ env.fixesCommand('')
 do
     local listing = {}
     for i = before + 1, #chat do if chat[i]:find('options: ', 1, true) then listing[#listing + 1] = chat[i] end end
-    local all = table.concat(listing, ' ')
+    local states = {}                              -- one list, wherever the lines wrap
+    for _, line in ipairs(listing) do states[#states + 1] = line:match('options: (.*)$') end
+    local all = table.concat(states, ', ')
     ok(#listing >= 7 and all:find('keepcars on', 1, true) and all:find('wheelfps on', 1, true) and all:find('swimfps on', 1, true) and all:find('background on, boatfoam on, boatradio on, camerafps on, chutefps on', 1, true) and all:find('drift off', 1, true) and all:find('floatclock on', 1, true)
         and all:find('turnfps on', 1, true) and all:find('vehiclefps on', 1, true) and all:find('chutefps on', 1, true) and all:find('pedfps on', 1, true) and all:find('pushfps on', 1, true)
         and all:find('occluders on', 1, true) and all:find('plates o', 1, true) and all:find('textcache on', 1, true),
@@ -398,6 +400,22 @@ do
     ok(same(get(stub + 21, 8), {0x8B, 0x86, 0x8E, 0, 0, 0, 0x2B, 0xC3}) and mem[stub + 29] == 0xE9
         and target(stub + 30) == va + 0x1B, 'a zero divisor: the position as it stands, to the store')
     ok(env.fixDialogScrollbar() == true and allocs == 1, 'asked again: in place, no second block')
+end
+
+print('\n== SA-MP\'s Alt+Enter, R5: off NOPs the call to its fullscreen toggle, on puts it back')
+do
+    local va = 0x02B20000 + 0x61CDC
+    local CALL, NOPS = hex('E8 2F F6 FF FF'), {0x90, 0x90, 0x90, 0x90, 0x90}
+    put(va - 9, unpack(hex('83 FE 0D 0F 85 48 FE FF FF E8 2F F6 FF FF E9 3E FE FF FF')))
+    ok(env.setSampAltEnter(true) == true and same(get(va, 5), CALL), 'on: SA-MP\'s call stays')
+    ok(env.setSampAltEnter(false) == true and same(get(va, 5), NOPS), 'off: five NOPs')
+    ok(mem[va + 5] == 0xE9 and mem[va - 9] == 0x83, 'nothing around it changes')
+    ok(env.setSampAltEnter(false) == true and same(get(va, 5), NOPS), 'off again: left as it is')
+    ok(env.setSampAltEnter(true) == true and same(get(va, 5), CALL), 'on: the call is back')
+    put(va, 0xE8, 0x11, 0x22, 0x33, 0x44)
+    ok(env.setSampAltEnter(false) == false and mem[va + 1] == 0x11, 'another mod\'s call there: refused, untouched')
+    put(va, unpack(CALL)); mem[va - 7] = 0x0C
+    ok(env.setSampAltEnter(false) == false and mem[va] == 0xE8, 'no `cmp esi, 0Dh` before it: refused')
 end
 
 print('\n== anisotropic filtering: the plugin\'s default and every loaded texture take the level')
@@ -938,9 +956,14 @@ local function r8(bs) local v = bs.data[bs.rd / 8 + 1] or 0; bs.rd = bs.rd + 8; 
 env.raknetBitStreamGetReadOffset = function(bs) return bs.rd end
 env.raknetBitStreamSetReadOffset = function(bs, n) bs.rd = n end
 env.raknetBitStreamIgnoreBits = function(bs, n) bs.rd = bs.rd + n end
+env.raknetBitStreamGetNumberOfBitsUsed = function(bs) return #bs.data * 8 end
+env.raknetBitStreamGetNumberOfUnreadBits = function(bs) return #bs.data * 8 - bs.rd end
 env.raknetBitStreamReadInt8 = r8
-env.raknetBitStreamReadInt16 = function(bs) return r8(bs) + r8(bs) * 256 end
+-- a field the stream is too short for reads as 0 whole, as in RakNet and moonsamp
+local function short(bs, n) if bs.rd + n * 8 > #bs.data * 8 then bs.rd = bs.rd + n * 8; return true end end
+env.raknetBitStreamReadInt16 = function(bs) if short(bs, 2) then return 0 end return r8(bs) + r8(bs) * 256 end
 env.raknetBitStreamReadInt32 = function(bs)
+    if short(bs, 4) then return 0 end
     local v = r8(bs) + r8(bs) * 0x100 + r8(bs) * 0x10000 + r8(bs) * 0x1000000
     return v >= 0x80000000 and v - 0x100000000 or v
 end
@@ -1147,6 +1170,255 @@ env.fixesCommand('')
 local teleports = false
 for i = before + 1, #chat do if chat[i]:find('5 teleport(s) dropped', 1, true) then teleports = true end end
 ok(teleports, 'the server data line counts 5 teleports')
+
+-- What SA-MP's handlers can take, parsed on their own: true when every name,
+-- line and count fits the buffers it is copied into.
+-- The third function says whether a read went past the end: SA-MP would read
+-- that field as whatever its buffer held, so such an RPC does not fit.
+local function bytesOf(bs)
+    local at = 0
+    return function() at = at + 1; return bs.data[at] or 0 end, function(n) at = at + n end,
+        function() return at > #bs.data end
+end
+local function animFits(bs)
+    local get, skip, short = bytesOf(bs)
+    skip(2)
+    local lib = get(); if lib < 1 or lib > 15 then return false end
+    skip(lib)
+    local name = get(); if name < 1 or name > 24 then return false end
+    skip(name)
+    return not short()
+end
+local function menuFits(bs)
+    local get, skip, short = bytesOf(bs)
+    local function line() local z = false; for _ = 1, 32 do if get() == 0 then z = true end end; return z end
+    if get() >= 128 then return false end
+    local two = get() + get() * 256 + get() * 65536 + get() * 16777216
+    if two > 1 then return false end
+    if not line() then return false end
+    skip(4 * (3 + two) + 4 * 13)
+    for _ = 0, two do
+        if not line() then return false end
+        local rows = get(); if rows > 12 then return false end
+        for _ = 1, rows do if not line() then return false end end
+    end
+    return not short()
+end
+-- A dialog's header and its text as SA-MP reads them
+local function dialogParts(bs)
+    local get, skip = bytesOf(bs)
+    skip(2)
+    local style = get()
+    for _ = 1, 3 do skip(get()) end
+    local n = get() + get() * 256
+    local t = {}
+    for i = 1, math.min(n, 4095) do t[i] = string.char(get()) end
+    return style, table.concat(t)
+end
+local function dialogLines(style, text)
+    local out = {}
+    for line in (text .. '\n'):gmatch('(.-)\n') do
+        if style == 4 or style == 5 then
+            for c in (line .. '\t'):gmatch('(.-)\t') do out[#out + 1] = c end
+        else
+            out[#out + 1] = line
+        end
+    end
+    return out
+end
+
+print('\n== RPCs: bad animation, menu and dialog data')
+do
+    local function dropped(id, bs, what)
+        local r, untouched, back = screen(id, bs)
+        ok(r == false and untouched and back, what .. ': dropped, read offset back at the start')
+    end
+    dropped(86, anim('', 'WALK_civi'), 'an empty library name')
+    dropped(86, anim(('L'):rep(16), 'WALK_civi'), 'a library name of 16 bytes')
+    dropped(173, anim('PED', ''), 'an actor animation with an empty name')
+    dropped(173, anim('PED', ('N'):rep(25)), 'an actor animation name of 25 bytes')
+    do
+        local bs = newBs(); w16(bs, 7); w8(bs, 255); wstr(bs, ('A'):rep(255)); w8(bs, 255)
+        dropped(86, bs, 'both names 255 bytes (the most a byte says)')
+    end
+    do
+        local bs = newBs(); w16(bs, 7); w8(bs, 4); wstr(bs, 'PED')
+        dropped(86, bs, 'cut off inside the library name')
+    end
+
+    local function badMenu(edit, what)
+        local bs = menu(2, 3); edit(bs.data); dropped(76, bs, what)
+    end
+    badMenu(function(d) d[1] = 128 end, 'menu id 128 (the pool holds 0-127)')
+    badMenu(function(d) d[1] = 255 end, 'menu id 255')
+    badMenu(function(d) d[2] = 2 end, 'a column flag of 2')
+    badMenu(function(d) d[5] = 0x80 end, 'a column flag with its top bit set')
+    badMenu(function(d) for i = 6, 37 do d[i] = 0x41 end end, 'an unterminated title')
+    local col1 = 1 + 4 + 32 + 16 + 52 + 1          -- the first header's first byte
+    badMenu(function(d) for i = col1, col1 + 31 do d[i] = 0x41 end end, 'an unterminated header')
+    badMenu(function(d) d[col1 + 32] = 13 end, '13 rows in column 1')
+    badMenu(function(d) d[col1 + 32] = 255 end, '255 rows in column 1')
+    badMenu(function(d) for i = col1 + 33, col1 + 64 do d[i] = 0x41 end end, 'an unterminated row')
+    local col2 = col1 + 33 + 3 * 32
+    badMenu(function(d) d[col2 + 32] = 13 end, '13 rows in column 2')
+    badMenu(function(d) for i = col2 + 33 + 64, col2 + 33 + 95 do d[i] = 0x41 end end, 'an unterminated last row in column 2')
+    local function cut(bytes, what)
+        local bs = newBs(); for _, b in ipairs(bytes) do w8(bs, b) end; dropped(76, bs, what)
+    end
+    cut({114, 1, 65}, 'cut off inside the column flag (3 bytes; in game it read as 0)')
+    cut({3, 120}, 'cut off after 2 bytes')
+    do
+        local bs = menu(2, 3); for i = #bs.data, #bs.data - 31, -1 do bs.data[i] = nil end
+        dropped(76, bs, 'cut off before its last row')
+    end
+    do
+        local bs = menu(1, 0); for i = #bs.data, #bs.data, -1 do bs.data[i] = nil end
+        dropped(76, bs, 'cut off before its row count')
+    end
+    do
+        local bs = anim('PED', 'WALK_civi'); for i = #bs.data, 1, -1 do if i > 2 + 1 + 3 + 1 + 4 then bs.data[i] = nil end end
+        dropped(86, bs, 'an animation cut off inside its name')
+    end
+    do
+        local bs = anim('PED', 'WALK_civi'); for i = #bs.data, 2 + 1 + 3 + 1 + 9 + 1, -1 do bs.data[i] = nil end
+        allPass(86, bs, 'an animation whose names are whole (what follows them is not checked)')
+    end
+    do
+        local bs = menu(1, 12); w8(bs, 0)
+        local r, untouched = screen(76, bs)
+        ok(r == nil and untouched, 'one column: what follows its rows is not read as a second column')
+    end
+
+    -- a list's lines and a tablist's cells cut to 128, the rest of each kept
+    local function cutTo(style, text, what)
+        local bs = dialog(style, text)
+        local head = {unpack(bs.data, 1, 3 + 5 + 4 + 6)}
+        local r, _, back = screen(61, bs)
+        local s, got = dialogParts(bs)
+        local want = dialogLines(style, text)
+        local lines = dialogLines(s, got)
+        local fits = #lines == #want
+        for i, l in ipairs(lines) do fits = fits and #l <= 128 and l == want[i]:sub(1, 128) end
+        ok(r == nil and back and same({unpack(bs.data, 1, #head)}, head) and fits,
+            what .. ': passed, header untouched, every line cut to its first 128 characters')
+    end
+    cutTo(2, ('a'):rep(129), 'a list line of 129 characters')
+    cutTo(2, 'short\n' .. ('b'):rep(4000) .. '\nshort', 'a 4000-character line between short ones')
+    cutTo(4, ('c'):rep(200) .. '\t' .. ('d'):rep(5) .. '\n' .. ('e'):rep(300), 'tablist cells of 200 and 300')
+    cutTo(5, 'H1\tH2\n' .. ('f'):rep(129) .. '\t\t' .. ('g'):rep(1000), 'a tablist with headers, an empty cell')
+    cutTo(2, ('\n'):rep(50) .. ('h'):rep(129), 'empty lines before a long one')
+    cutTo(4, ('\t'):rep(30) .. ('i'):rep(400) .. '\n', 'empty cells, a trailing newline')
+    do
+        local bs = dialog(2, ('j'):rep(129)); w8(bs, 0x55)
+        local r = screen(61, bs)
+        local _, got = dialogParts(bs)
+        ok(r == nil and #got == 128, 'what follows the text is not kept after a cut (SA-MP reads nothing past it)')
+    end
+    for _, style in ipairs({0, 1, 3, 6, 255}) do
+        allPass(61, dialog(style, ('k'):rep(3000)), ('style %d (not a list): left alone, however long'):format(style))
+    end
+    env.fixesCommand('dialoglines off')
+    allPass(61, dialog(2, ('l'):rep(300)), 'dialoglines off: a long list line passes')
+    env.fixesCommand('dialoglines on')
+end
+
+print('\n== RPCs: EXPORTS.checkRpc, for the in-game stress script')
+do
+    local function serverLine()
+        local from = #chat
+        env.fixesCommand('')
+        for i = from + 1, #chat do if chat[i]:find('server data', 1, true) then return chat[i] end end
+    end
+    local was = serverLine()
+    local bad = anim('', 'X')
+    bad.rd = 0
+    ok(env.EXPORTS.checkRpc(86, bad) == false and bad.rd == 0, 'a bad animation: false, read offset back')
+    local good = menu(1, 2)
+    good.rd = 0
+    ok(env.EXPORTS.checkRpc(76, good) == true, 'a good menu: true')
+    local long = dialog(2, ('z'):rep(200))
+    long.rd = 0
+    ok(env.EXPORTS.checkRpc(61, long) == true and #select(2, dialogParts(long)) == 128, 'a long list line: true, cut in place')
+    ok(env.EXPORTS.checkRpc(93, newBs()) == true, 'an RPC it does not check: true')
+    local readFloat = env.raknetBitStreamReadFloat
+    env.raknetBitStreamReadFloat = function() error('no float') end
+    local r, why = env.EXPORTS.checkRpc(12, newBs())
+    env.raknetBitStreamReadFloat = readFloat
+    ok(r == nil and tostring(why):find('no float', 1, true), 'a check that fails: nil and the error')
+    ok(serverLine() == was, 'nothing counted: the /fixes line is unchanged')
+end
+
+-- Random RPCs built from good ones, then broken: whatever passes must fit.
+print('\n== RPCs: 6000 broken RPCs, anything that passes fits SA-MP\'s buffers')
+do
+    local seed = 20261204
+    local function rand(n) seed = seed * 16807 % 2147483647; return seed % n end
+    local EDGE = {0, 1, 12, 13, 15, 16, 24, 25, 31, 32, 127, 128, 129, 254, 255}
+    local function breakUp(bs)
+        local d = bs.data
+        for _ = 1, 1 + rand(4) do
+            local k = rand(5)
+            if k == 0 and #d > 0 then d[1 + rand(#d)] = rand(256)
+            elseif k == 1 and #d > 0 then d[1 + rand(#d)] = EDGE[1 + rand(#EDGE)]
+            elseif k == 2 and #d > 0 then for i = #d, 1 + rand(#d), -1 do d[i] = nil end
+            elseif k == 3 then for _ = 1, rand(40) do d[#d + 1] = rand(256) end
+            elseif #d > 0 then local at = 1 + rand(#d); for i = at, math.min(#d, at + rand(40)) do d[i] = 0x41 end end
+        end
+        return bs
+    end
+    local NAMES = {'PED', 'DEALER', ('L'):rep(15), 'X'}
+    local bad, passedBad, checked, kept = 0, 0, 0, true
+    for i = 1, 2000 do
+        local id = i % 2 == 0 and 86 or 173
+        local bs = breakUp(anim(NAMES[1 + rand(#NAMES)], ('N'):rep(1 + rand(24))))
+        local fits = animFits(bs)
+        local r, untouched, back = screen(id, bs)
+        kept = kept and untouched and back
+        if not fits then bad = bad + 1; if r ~= false then passedBad = passedBad + 1 end end
+        if fits and r == false then passedBad = passedBad + 1 end
+        checked = checked + 1
+    end
+    ok(passedBad == 0 and kept, ('animations: %d of %d broken, all of those dropped, every good one passed, none changed'):format(bad, checked))
+    bad, passedBad, checked, kept = 0, 0, 0, true
+    for _ = 1, 2000 do
+        local bs = breakUp(menu(1 + rand(2), rand(13)))
+        local fits = menuFits(bs)
+        local r, untouched, back = screen(76, bs)
+        kept = kept and untouched and back
+        if (not fits) ~= (r == false) then passedBad = passedBad + 1 end
+        if not fits then bad = bad + 1 end
+        checked = checked + 1
+    end
+    ok(passedBad == 0 and kept, ('menus: %d of %d broken, all of those dropped, every good one passed, none changed'):format(bad, checked))
+    local long, wrong = 0, 0
+    for _ = 1, 2000 do
+        local parts = {}
+        for p = 1, 1 + rand(12) do
+            parts[p] = ('m'):rep(rand(4) == 0 and 100 + rand(400) or rand(60)) .. ({'\n', '\t', '\n', ''})[1 + rand(4)]
+        end
+        local style = ({0, 1, 2, 3, 4, 5, 2, 4})[1 + rand(8)]
+        local text = table.concat(parts)
+        local bs = dialog(style, text)
+        local r, untouched, back = screen(61, bs)
+        local s, got = dialogParts(bs)
+        local want = dialogLines(style, text)
+        local hasLong = false
+        for _, l in ipairs(want) do hasLong = hasLong or #l > 128 end
+        local isList = style == 2 or style == 4 or style == 5
+        if isList and hasLong then long = long + 1 end
+        local good = r == nil and back and s == style
+        if isList then
+            local lines = dialogLines(s, got)
+            good = good and #lines == #want
+            for i, l in ipairs(lines) do good = good and #l <= 128 and l == want[i]:sub(1, 128) end
+            good = good and (hasLong or untouched)
+        else
+            good = good and untouched
+        end
+        if not good then wrong = wrong + 1 end
+    end
+    ok(wrong == 0, ('dialogs: %d of 2000 lists with long lines, every line cut to 128 and kept otherwise, the rest untouched'):format(long))
+end
 
 --------------------------------------------------------------------------------
 -- 0.13.0: every patch's stock bytes are gta_sa.exe 1.0 US's
@@ -2955,6 +3227,79 @@ end
 print('\n== the log: logs\\fixes.log, a timed line each')
 ok(files.logOpened == 'wb' and #printed > 0, 'opened once, from the first line: ' .. tostring(files.logOpened) .. ', ' .. #printed .. ' lines')
 ok(tostring(files.logTime):match('^%d%d:%d%d:%d%d  $') and files.logEol == '\r\n', 'the time first, CRLF last')
+
+--------------------------------------------------------------------------------
+-- 0.27.12: the chat's line shift
+--------------------------------------------------------------------------------
+-- CChat::AddEntry's shift as every build has it (R5's rva), then the line
+-- write into the last slot that follows it.
+local CS_RVA = 0x67BE5
+local CS_SHIFT = '8D BD 32 01 00 00 8D B5 2E 02 00 00 B9 9C 18 00 00 F3 A5'
+
+local function chatSamp(base, shift, twice)
+    loadSamp(base, 0)
+    local nt = base + 0x118
+    put(nt + 6, 1, 0); put(nt + 20, 0xE0, 0)
+    local sec = nt + 24 + 0xE0
+    putU32(sec + 8, 0x2000); putU32(sec + 12, 0x67000); putU32(sec + 36, 0x60000020)
+    put(base + CS_RVA, unpack(hex(shift or CS_SHIFT)))
+    put(base + CS_RVA + 19, 0x8B, 0x74, 0x24, 0x18)
+    if twice then put(base + CS_RVA + 0x800, unpack(hex(CS_SHIFT))) end
+    upvalue(env.fixChatShift, 'CS').va = nil
+end
+
+for _, base in ipairs({0x10000000, 0x02B00000}) do
+    local tag = ('base 0x%08X'):format(base)
+    print(('\n== chat shift, SA-MP R5 at %s: found by its shape, 99 lines'):format(tag))
+    chatSamp(base)
+    local imm = base + CS_RVA + 13
+    ok(env.fixChatShift() == true, tag .. ': applied')
+    ok(getU32(imm) == 0x185D, tag .. ': moves 0x185D dwords')
+    ok(same(get(base + CS_RVA, 23), hex((CS_SHIFT:gsub('9C 18', '5D 18')) .. ' 8B 74 24 18')),
+        tag .. ': nothing else changed: ' .. table.concat(get(base + CS_RVA, 23), ' '))
+    ok(printed[#printed]:find('moves 99 lines, not 100', 1, true), tag .. ': said: ' .. tostring(printed[#printed]))
+    local before = snapshot(0x01000000, 0x7FFFFFFF)
+    ok(env.fixChatShift() == true and unchanged(before, snapshot(0x01000000, 0x7FFFFFFF)), tag .. ': asked again, nothing written')
+end
+
+print('\n== chat shift: already 99 lines (a reload) is in place')
+chatSamp(0x10000000, (CS_SHIFT:gsub('9C 18', '5D 18')))
+do
+    local before = snapshot(0x01000000, 0x7FFFFFFF)
+    ok(env.fixChatShift() == true and unchanged(before, snapshot(0x01000000, 0x7FFFFFFF)), 'true, not a byte changed')
+end
+
+for _, case in ipairs({
+        {'another mod\'s chat size', CS_SHIFT:gsub('9C 18', '40 1F'), 'another mod\'s chat size'},
+        {'no rep movsd after it', CS_SHIFT:gsub('F3 A5$', '90 90'), 'not followed by rep movsd'}}) do
+    print(('\n== chat shift: %s: left alone'):format(case[1]))
+    chatSamp(0x10000000, case[2])
+    local before = snapshot(0x01000000, 0x7FFFFFFF)
+    ok(env.fixChatShift() == false and unchanged(before, snapshot(0x01000000, 0x7FFFFFFF)), case[1] .. ': nothing written')
+    ok(printed[#printed]:find(case[3], 1, true), case[1] .. ': said: ' .. tostring(printed[#printed]))
+end
+
+print('\n== chat shift: missing, twice or unmapped: not patched')
+chatSamp(0x10000000, (CS_SHIFT:gsub('^8D BD', '8D BE')))
+ok(env.fixChatShift() == false and printed[#printed]:find('no chat shift in samp.dll', 1, true), 'not there: ' .. tostring(printed[#printed]))
+chatSamp(0x10000000, nil, true)
+do
+    local before = snapshot(0x01000000, 0x7FFFFFFF)
+    ok(env.fixChatShift() == false and unchanged(before, snapshot(0x01000000, 0x7FFFFFFF))
+        and printed[#printed]:find('in samp.dll twice', 1, true), 'twice: neither written')
+end
+chatSamp(0x10000000)
+unmapped = function(va) return va >= 0x10067000 and va < 0x10069000 end
+ok(env.fixChatShift() == false and getU32(0x10000000 + CS_RVA + 13) == 0x189C, 'an unmapped .text is not read')
+unmapped = nil
+do
+    local oldBase = sampBase
+    sampBase = 0
+    upvalue(env.fixChatShift, 'CS').va = nil
+    ok(env.fixChatShift() == false, 'no samp.dll yet: false, for main to ask again')
+    sampBase = oldBase
+end
+ok(env.main and upvalue(env.main, 'noteFix') ~= nil, 'main notes it')
 
 print(('\nfixes: %d passed, %d failed'):format(passed, failed))
 os.exit(failed == 0 and 0 or 1)

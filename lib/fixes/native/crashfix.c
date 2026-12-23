@@ -23,7 +23,8 @@
  * stencilveh, stencilobj and ikchain are San Andreas Online's
  * (Dryxio/san-andreas-online, an MTA fork, GPLv3); ikchain checks where the
  * game looks the effector up, after its own checks.
- * camnan is ours: a camera gone NaN is set up again. chokesrc is MTA's from
+ * camnan, entertimed and setpedin are ours: a camera gone NaN is set up
+ * again; a deleted vehicle ends an enter-car task. chokesrc is MTA's from
  * CMultiplayerSA_1.3.cpp; soundlen is gta-reversed's.
  * A crash averted is one `lock inc` on the hook's counter; fixes reads them.
  * MTA's frame-rate fixes are in framerate.c and FramerateVigilante's in
@@ -165,6 +166,10 @@
     H(chokesrc, "CEventHandler::ComputeDamageResponse: a choking weapon with no source ped", 0x4C0403, 6, -1, \
         "\x8B\x8D\x7C\x04\x00\x00") \
     H(soundlen, "CAESound::UpdatePlayTime: a looping sound of length 0", 0x4EF33D, 6, -1, "\x0F\xBF\xFF\x99\xF7\xFF") \
+    H(entertimed, "CTaskComplexEnterCarAsDriverTimed::ControlSubTask: a deleted vehicle", 0x63AEF8, 8, -1, \
+        "\x8B\x46\x0C\x85\xC0\x57\x75\x15") \
+    H(setpedin, "CTaskSimpleCarSetPedInAsDriver::ProcessPed: a deleted vehicle", 0x64B950, 8, -1, \
+        "\x6A\xFF\x64\xA1\x00\x00\x00\x00") \
     H(samp,"SA-MP's association helper: bad pointers", 0, 5, -1, "\x74\x12\x8B\x50\x10")
 
 #define DECLARE(k, name, va, len, mi, stock) void cf_hook_##k(void); volatile LONG cf_n_##k;
@@ -192,7 +197,7 @@ int cf_bad_write(void *p, unsigned n) { return bad_write(p, n); }
 /* ------------------------------------------------------------------------ */
 /* CTaskSimpleCarFallOut::FinishAnimFallOutCB (misc21)                      */
 /* ------------------------------------------------------------------------ */
-static int is_vehicle(const uint8_t *p)
+int cf_is_vehicle(const uint8_t *p)
 {
     const uint8_t *pool = *(const uint8_t **)0xB74494;                /* CPools::ms_pVehiclePool */
     if (!pool) return 0;
@@ -209,7 +214,7 @@ int cf_fall_out_valid(void *assoc, uint32_t *task)
 {
     (void)assoc;
     if (IsBadReadPtr(task, 0x14) || task[0] != 0x86EFD0) return 0;
-    if (task[4] && !is_vehicle((const uint8_t *)task[4])) {
+    if (task[4] && !cf_is_vehicle((const uint8_t *)task[4])) {
         task[4] = 0;
         InterlockedIncrement(&cf_n_misc21);
     }
@@ -1554,6 +1559,43 @@ __asm__(
 "1:  AVERTED followtask\n"
 "    GO 0x523EA0\n"
 
+/* CTaskComplexEnterCarAsDriverTimed::ControlSubTask (task in esi): a vehicle
+ * the pool no longer holds, deleted with the task's reference lost, is
+ * dropped and the task ends as with none (a remote player's 3 s warp into it) */
+"HOOK entertimed\n"
+"    push edi\n"
+"    mov eax, dword ptr [esi+0x0C]\n"
+"    test eax, eax\n"
+"    jz 1f\n"
+"    push eax\n"
+"    call _cf_is_vehicle\n"
+"    add esp, 4\n"
+"    test eax, eax\n"
+"    jz 2f\n"
+"    mov eax, dword ptr [esi+0x0C]\n"
+"    GO 0x63AF15\n"
+"2:  mov dword ptr [esi+0x0C], 0\n"
+"    AVERTED entertimed\n"
+"1:  GO 0x63AF00\n"
+
+/* CTaskSimpleCarSetPedInAsDriver::ProcessPed (task in ecx): no live vehicle,
+ * the task is done before the ped is put in it */
+"HOOK setpedin\n"
+"    push ecx\n"
+"    push dword ptr [ecx+0x10]\n"
+"    call _cf_is_vehicle\n"
+"    add esp, 4\n"
+"    pop ecx\n"
+"    test eax, eax\n"
+"    jz 1f\n"
+"    push -1\n"
+"    mov eax, dword ptr fs:0\n"
+"    GO 0x64B958\n"
+"1:  mov dword ptr [ecx+0x10], 0\n"
+"    AVERTED setpedin\n"
+"    mov al, 1\n"
+"    ret 4\n"
+
 /* CEventHandler::ComputeDamageResponse: the damage's source ped in ebp, null
  * for a spray, extinguisher or tear gas whose ped is gone: no choke */
 "HOOK chokesrc\n"
@@ -1756,7 +1798,7 @@ typedef struct {
 #define ROW(k, name, va, len, mi, stock) {#k, name, va, len, mi, stock, cf_hook_##k, &cf_n_##k, "crashfix"},
 #define FROW(k, option, name, va, len, stock) {#k, name, va, len, -1, stock, cf_hook_##k, &cf_n_##k, option},
 #define PROW(k, option, kind, name, va, len, stock, to) {#k, name, va, len, -1, stock, NULL, &cf_n_##k, option, kind, to},
-static Hook hooks[] = { HOOKS(ROW) PEDMATRIX(FROW, PROW) FRAMERATE(FROW, PROW) VIGILANTE(FROW, PROW) MIXSETS(FROW, PROW) HFPS(FROW, PROW) GLASSLIST(PROW) GLASSDEPTH(FROW, PROW) SKY(FROW, PROW) ANISO(FROW, PROW) MIRROR(FROW, PROW) STREAM(FROW) DRAWCOUNT(FROW, PROW) PARKED(FROW) };
+static Hook hooks[] = { HOOKS(ROW) PEDMATRIX(FROW, PROW) FRAMERATE(FROW, PROW) VIGILANTE(FROW, PROW) MIXSETS(FROW, PROW) HFPS(FROW, PROW) GLASSLIST(PROW) GLASSDEPTH(FROW, PROW) SKY(FROW, PROW) ANISO(FROW, PROW) MIRROR(FROW, PROW) STREAM(FROW) DRAWCOUNT(FROW, PROW) PARKED(FROW) PARKEDCTL(FROW) };
 #define HOOK_COUNT ((int)(sizeof hooks / sizeof hooks[0]))
 
 /* Whether the row `key` is in place (the hooks that depend on another's) */
